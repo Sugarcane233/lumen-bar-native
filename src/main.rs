@@ -16,15 +16,16 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex as StdMutex, OnceLock};
 
 const WM_APP_SYNC: u32 = 0x8000 + 1;
-/// Height of the bar; the same value is used for the AppBar reservation so the
-/// work area matches what we draw.
-const BAR_H: i32 = 52;
-/// The visible glass is a floating capsule inside the reserved AppBar band.
+/// Height of the reserved band and the full-width edge bar. The floating capsule
+/// shares its bottom edge with this band, so the work area matches what we draw.
+const BAR_H: i32 = 38;
+/// The visible floating capsule: 34 px tall, ending at BAR_Y + BAR_VISIBLE_H == BAR_H.
 const BAR_X: i32 = 12;
 const BAR_Y: i32 = 4;
-const BAR_VISIBLE_H: i32 = 44;
-const BAR_EDGE_H: i32 = 48;
-const BAR_RADIUS: f32 = 22.0;
+const BAR_VISIBLE_H: i32 = 34;
+const BAR_RADIUS: f32 = 17.0;
+/// Breathing room between the outer capsule and the inset control pills.
+const BAR_PILL_INSET: f32 = 4.0;
 static CFG: OnceLock<StdMutex<config::Config>> = OnceLock::new();
 static BAR: AtomicIsize = AtomicIsize::new(0);
 fn cfg_cell() -> &'static StdMutex<config::Config> { CFG.get_or_init(|| StdMutex::new(config::Config::default())) }
@@ -608,8 +609,8 @@ impl App {
             return;
         }
         let cfg = cfg_cell().lock().map(|g| g.clone()).unwrap_or_default();
-        let pill_t = 5.0;
-        let in_band = y >= pill_t && y <= (pill_t + 32.0).min(self.height as f32 - 5.0);
+        let pill_t = BAR_PILL_INSET;
+        let in_band = y >= pill_t && y <= self.height as f32 - BAR_PILL_INSET;
         if !in_band {
             return;
         }
@@ -676,8 +677,8 @@ impl App {
     /// or resizing the window. The glass engine keeps its texture and swap chain;
     /// only the visible shape/radius changes.
     ///
-    /// The window itself is always a 1920x48 DComp surface, so the visible shape
-    /// also becomes its Win32 region. That is what lets WindowFromPoint / the
+    /// The composition surface spans the monitor-wide BAR_H band; the visible
+    /// shape also becomes the window's Win32 region. That is what lets WindowFromPoint / the
     /// desktop mouse router skip the transparent corners and margins and reach
     /// the wallpaper or window underneath.
     fn apply_pointer_region(&self) {
@@ -697,7 +698,7 @@ impl App {
     fn set_edge_mode(&mut self, edge: bool, tint: Option<[f32; 4]>, dark: bool) {
         let sw = unsafe { GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN) };
         let (ox, oy, w, h) = if edge {
-            (0, 0, sw.max(320), BAR_EDGE_H)
+            (0, 0, sw.max(320), BAR_H)
         } else {
             (BAR_X, BAR_Y, (sw - BAR_X * 2).max(320), BAR_VISIBLE_H)
         };
@@ -924,7 +925,7 @@ fn main() {
         // Keep one monitor-wide composition surface at a fixed origin. The visible
         // capsule floats inside it; the fullscreen edge mode simply fills it.
         let win_w = sw.max(320);
-        let win_h = BAR_EDGE_H;
+        let win_h = BAR_H;
         let logical_w = (win_w - BAR_X * 2).max(320);
         let Ok(hinst) = GetModuleHandleW(None) else { return };
         let cls = w!("LumenBarNative");
@@ -983,7 +984,7 @@ fn main() {
             radius_px: Some(if init_edge { 0.0 } else { BAR_RADIUS }),
             cut_corners: true,
             shape: Some(if init_edge {
-                [0.0, 0.0, GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN) as f32, BAR_EDGE_H as f32]
+                [0.0, 0.0, GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN) as f32, BAR_H as f32]
             } else {
                 [BAR_X as f32, BAR_Y as f32, logical_w as f32, BAR_VISIBLE_H as f32]
             }),
@@ -994,7 +995,7 @@ fn main() {
         let _ = attached;
         popup::init(on_popup_event);
         system::start_workers();
-        if cfg.reserve_space { appbar::start(BAR_VISIBLE_H); }
+        if cfg.reserve_space { appbar::start(BAR_H); }
         let _ = SetTimer(Some(hwnd), 1, 400, None);
         let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

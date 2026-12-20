@@ -65,8 +65,8 @@ impl App {
             glass_stroke(d2d, 0.8, 0.8, w - 0.8, h - 0.8, BAR_RADIUS - 0.8, sheen, 1.0);
         }
 
-        let pill_t = 5.0;
-        let pill_b = h - 5.0;
+        let pill_t = BAR_PILL_INSET;
+        let pill_b = h - BAR_PILL_INSET;
         let pill_r = (pill_b - pill_t) * 0.5;
 
         // ── rightmost clock capsule: content-hugging width, date soft / time strong ──
