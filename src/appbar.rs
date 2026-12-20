@@ -21,10 +21,13 @@ struct State {
     hwnd: isize,
     /// Desired reservation height; 0 = reservation disabled.
     wanted: i32,
+    /// Temporarily withdraw the reserved work area while a fullscreen game owns the display.
+    suspended: bool,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { hwnd: 0, wanted: 0 });
+static STATE: Mutex<State> = Mutex::new(State { hwnd: 0, wanted: 0, suspended: false });
 const WM_APPBAR: u32 = 0x8000 + 0x31;
+const WM_APPBAR_SUSPEND: u32 = 0x8000 + 0x32;
 /// Callback message offset used by shell AppBars; notifications arrive in lParam.
 const ABN_POSCHANGED: u32 = 1;
 
@@ -41,6 +44,25 @@ pub fn start(height: i32) {
     };
     if spawn {
         std::thread::spawn(move || unsafe { run() });
+    }
+}
+
+/// Hide or restore the reservation without destroying the AppBar thread. Used
+/// while a borderless/fullscreen game owns the whole monitor: the bar window
+/// itself is hidden by the app, and the work area becomes whole again too.
+pub fn set_suspended(suspend: bool) {
+    let hwnd = {
+        let mut st = state();
+        if st.suspended == suspend {
+            return;
+        }
+        st.suspended = suspend;
+        st.hwnd
+    };
+    if hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut core::ffi::c_void)), WM_APPBAR_SUSPEND, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
@@ -71,8 +93,11 @@ unsafe fn abm(msg: u32, hwnd: HWND, edit: impl FnOnce(&mut APPBARDATA)) -> usize
 }
 
 unsafe fn apply(hwnd: HWND) {
-    let height = { state().wanted };
-    if height <= 0 {
+    let (height, suspended) = {
+        let st = state();
+        (st.wanted, st.suspended)
+    };
+    if height <= 0 || suspended {
         return;
     }
     let width = GetSystemMetrics(SM_CXSCREEN);
@@ -96,6 +121,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, _wparam: WPARAM, lparam:
         // wParam is our own window handle; the notification code lives in lParam.
         if lparam.0 as u32 == ABN_POSCHANGED {
             apply(hwnd);
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_APPBAR_SUSPEND {
+        let suspended = state().suspended;
+        if suspended {
+            abm(ABM_REMOVE, hwnd, |_| {});
+            crate::config::log_line("appbar: suspended for fullscreen app");
+        } else if state().wanted > 0 {
+            let ok = abm(ABM_NEW, hwnd, |_| {});
+            crate::config::log_line(format!("appbar: resumed register={ok}"));
+            if ok != 0 {
+                apply(hwnd);
+            }
         }
         return LRESULT(0);
     }
@@ -146,23 +185,25 @@ unsafe fn run() {
     };
     // Publish only if reservation is still wanted; a stop() that landed while we were
     // starting up has already reset `wanted`, so this fresh window is simply torn down.
-    let (go, height) = {
+    let (go, height, suspended) = {
         let mut st = state();
         if st.wanted > 0 && st.hwnd == 0 {
             st.hwnd = hwnd.0 as isize;
-            (true, st.wanted)
+            (true, st.wanted, st.suspended)
         } else {
-            (false, 0)
+            (false, 0, false)
         }
     };
     if !go {
         let _ = DestroyWindow(hwnd);
         return;
     }
-    let ok = abm(ABM_NEW, hwnd, |_| {});
-    crate::config::log_line(format!("appbar: register={ok} height={height}"));
-    if ok != 0 {
-        apply(hwnd);
+    if !suspended {
+        let ok = abm(ABM_NEW, hwnd, |_| {});
+        crate::config::log_line(format!("appbar: register={ok} height={height}"));
+        if ok != 0 {
+            apply(hwnd);
+        }
     }
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).as_bool() {

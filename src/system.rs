@@ -601,17 +601,48 @@ fn dominant_hue(bgra: &[u8]) -> Option<[f64; 3]> {
     Some([best[1] / best[0], best[2] / best[0], best[3] / best[0]])
 }
 
-/// True while a real, visible non-shell window owns the foreground and fills
-/// either its whole monitor or its monitor's work area. The first case covers
-/// games and F11/kiosk fullscreen; the second covers ordinary maximized apps
-/// (whose visible DWM frame stops just above the taskbar / reserved AppBar).
+/// How a real foreground window relates to its monitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForegroundMode {
+    Normal,
+    /// An ordinary maximized app: the bar stays visible and takes its colour.
+    Maximized,
+    /// A borderless/fullscreen app owns the display: get the bar out of its way.
+    Fullscreen,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Box4 { left: i32, top: i32, right: i32, bottom: i32 }
+
 /// Visible frame bounds come from DWM so invisible resize borders and drop
-/// shadows cannot make a merely restored window look full-screen.
-pub fn foreground_fullscreen() -> bool {
+/// shadows cannot make a merely restored window look full-screen. Style and
+/// zoom state separate an ordinary maximized window from a frameless window
+/// that fills the display: the former keeps the tinted edge bar, the latter
+/// (Warframe and other borderless games, F11/kiosk) makes the bar hide.
+fn foreground_mode_for(frame: Box4, monitor: Box4, work: Box4, zoomed: bool, style: u32) -> ForegroundMode {
+    let covers = |area: Box4| {
+        // One-pixel tolerance for DWM rounding on mixed-DPI monitors.
+        frame.left <= area.left + 1 && frame.top <= area.top + 1
+            && frame.right >= area.right - 1 && frame.bottom >= area.bottom - 1
+    };
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    let standard_frame = style & WS_CAPTION == WS_CAPTION;
+    if covers(monitor) {
+        // With the AppBar reservation off, rcWork can equal rcMonitor. A
+        // zoomed window with its standard frame is still just maximized.
+        if zoomed && standard_frame { ForegroundMode::Maximized } else { ForegroundMode::Fullscreen }
+    } else if covers(work) {
+        // A captionless, non-zoomed window sized to the reserved work area is
+        // also a borderless fullscreen game (it simply honoured the AppBar).
+        if !zoomed && !standard_frame { ForegroundMode::Fullscreen } else { ForegroundMode::Maximized }
+    } else {
+        ForegroundMode::Normal
+    }
+}
+
+pub fn foreground_mode() -> ForegroundMode {
     use std::ffi::c_void;
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Box4 { left: i32, top: i32, right: i32, bottom: i32 }
     #[repr(C)]
     #[allow(dead_code)] // cb_size/flags are ABI fields consulted by GetMonitorInfoW.
     struct MonitorInfo { cb_size: u32, rc_monitor: Box4, rc_work: Box4, flags: u32 }
@@ -622,6 +653,8 @@ pub fn foreground_fullscreen() -> bool {
         #[link_name = "IsWindowVisible"] fn raw_visible(h: *mut c_void) -> i32;
         #[link_name = "MonitorFromWindow"] fn raw_monitor(h: *mut c_void, flags: u32) -> *mut c_void;
         #[link_name = "GetMonitorInfoW"] fn raw_monitor_info(m: *mut c_void, info: *mut MonitorInfo) -> i32;
+        #[link_name = "GetWindowLongW"] fn raw_style(h: *mut c_void, index: i32) -> i32;
+        #[link_name = "IsZoomed"] fn raw_zoomed(h: *mut c_void) -> i32;
     }
     #[link(name = "dwmapi")]
     unsafe extern "system" {
@@ -630,14 +663,14 @@ pub fn foreground_fullscreen() -> bool {
     unsafe {
         let h = raw_foreground();
         if h.is_null() || raw_visible(h) == 0 {
-            return false;
+            return ForegroundMode::Normal;
         }
         if raw_is_shell_surface(h) {
-            return false;
+            return ForegroundMode::Normal;
         }
         let mut r = Box4 { left: 0, top: 0, right: 0, bottom: 0 };
         if raw_window_rect(h, &mut r) == 0 {
-            return false;
+            return ForegroundMode::Normal;
         }
         // DWMWA_EXTENDED_FRAME_BOUNDS = 9. A maximized window's visible frame
         // equals rcWork; a fullscreen window's equals rcMonitor. Raw
@@ -647,18 +680,15 @@ pub fn foreground_fullscreen() -> bool {
         let frame = if dwm_ok { visible } else { r };
         let monitor = raw_monitor(h, 2 /* MONITOR_DEFAULTTONEAREST */);
         if monitor.is_null() {
-            return false;
+            return ForegroundMode::Normal;
         }
         let mut info = MonitorInfo { cb_size: std::mem::size_of::<MonitorInfo>() as u32, rc_monitor: r, rc_work: r, flags: 0 };
         if raw_monitor_info(monitor, &mut info) == 0 {
-            return false;
+            return ForegroundMode::Normal;
         }
-        let covers = |area: &Box4| {
-            // One-pixel tolerance for DWM rounding on mixed-DPI monitors.
-            frame.left <= area.left + 1 && frame.top <= area.top + 1
-                && frame.right >= area.right - 1 && frame.bottom >= area.bottom - 1
-        };
-        covers(&info.rc_monitor) || covers(&info.rc_work)
+        let style = raw_style(h, -16 /* GWL_STYLE */) as u32;
+        let zoomed = raw_zoomed(h) != 0;
+        foreground_mode_for(frame, info.rc_monitor, info.rc_work, zoomed, style)
     }
 }
 
@@ -683,5 +713,29 @@ mod tests {
         assert!(!shell_surface_attributes("Zed::Window", 0x0000_0080, true));
         // Nor is an untitled window that is still redirected and composition-backed.
         assert!(!shell_surface_attributes("Zed::Window", 0x0020_0000, true));
+    }
+
+    #[test]
+    fn borderless_game_is_fullscreen_while_maximized_apps_only_tint() {
+        let monitor = Box4 { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let work = Box4 { left: 0, top: 38, right: 1920, bottom: 1080 };
+        // Captured live from Warframe.x64: WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS.
+        let game_style = 0x9400_0000;
+        assert_eq!(foreground_mode_for(monitor, monitor, work, false, game_style), ForegroundMode::Fullscreen);
+        // Captured live from a maximized DSH window: WS_OVERLAPPEDWINDOW | WS_MAXIMIZE.
+        let app_style = 0x15C7_0000;
+        assert_eq!(foreground_mode_for(work, monitor, work, true, app_style), ForegroundMode::Maximized);
+        // With no reserved band, rcWork equals rcMonitor; ordinary maximize is still not "fullscreen game".
+        assert_eq!(foreground_mode_for(monitor, monitor, monitor, true, app_style), ForegroundMode::Maximized);
+        // A smaller restored window is left alone, even if it reaches the bottom edge.
+        let restored = Box4 { left: 300, top: 100, right: 1620, bottom: 1080 };
+        assert_eq!(foreground_mode_for(restored, monitor, work, false, app_style), ForegroundMode::Normal);
+        // A borderless game that was sized to the work area still hides the bar.
+        assert_eq!(foreground_mode_for(work, monitor, work, false, game_style), ForegroundMode::Fullscreen);
+        // A captionless window that is explicitly zoomed is a custom-chrome maximized app.
+        assert_eq!(
+            foreground_mode_for(work, monitor, work, true, game_style),
+            ForegroundMode::Maximized
+        );
     }
 }

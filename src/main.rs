@@ -114,7 +114,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics,
     PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos, ShowWindow,
     TranslateMessage, WNDCLASSW, WM_DESTROY, WM_TIMER, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     AppendMenuW, CreatePopupMenu, DestroyMenu, TrackPopupMenu, SetForegroundWindow, PostMessageW,
     MF_STRING, MF_SEPARATOR, TPM_RIGHTBUTTON, TPM_RETURNCMD,
     TPM_TOPALIGN, WM_NULL, WM_MOUSEMOVE, WM_LBUTTONUP, WM_RBUTTONUP,
@@ -234,6 +235,8 @@ struct App {
     origin_x: i32,
     origin_y: i32,
     edge_mode: bool,
+    /// Hidden while a borderless/fullscreen game owns the monitor.
+    hidden: bool,
     dark: bool,
     /// App-matched glass colour while a full-screen window owns the display.
     tint: Option<[f32; 4]>,
@@ -385,6 +388,7 @@ impl App {
             origin_x: BAR_X,
             origin_y: BAR_Y,
             edge_mode: false,
+            hidden: false,
             dark: false,
             tint: None,
             last_time: String::new(),
@@ -739,13 +743,55 @@ impl App {
         log(&format!("tint app={:?} -> {tint:?}", self.last_app));
     }
 
+    /// Get out of a fullscreen game's way without activating, moving or
+    /// rebuilding the glass surface. The poll timer stays alive in WM_TIMER.
+    unsafe fn hide_bar(&mut self, app: &str) {
+        self.hover = None;
+        self.hover_more = false;
+        popup::hide();
+        let ok = ShowWindow(self.hwnd, SW_HIDE);
+        self.hidden = true;
+        log(&format!("bar hidden for fullscreen app={app:?} show={ok:?}"));
+    }
+
+    /// Bring the original floating/edge surface back after the game releases
+    /// the foreground, without stealing focus from the window the user chose.
+    unsafe fn show_bar(&mut self) {
+        let shown = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        let positioned = SetWindowPos(
+            self.hwnd,
+            Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        self.hidden = false;
+        log(&format!("bar shown after fullscreen app show={shown:?} topmost={positioned:?}"));
+    }
+
     fn tick(&mut self, force: bool) {
         let st = unsafe { GetLocalTime() };
         let time = format!("{:02}:{:02}", st.wHour, st.wMinute);
         let week = ["日", "一", "二", "三", "四", "五", "六"][(st.wDayOfWeek as usize) % 7];
         let date = format!("{}月{}日 周{}", st.wMonth, st.wDay, week);
         let fg = system::foreground_name();
-        let want_edge = !fg.is_empty() && system::foreground_fullscreen();
+        let fg_mode = system::foreground_mode();
+        if fg_mode == system::ForegroundMode::Fullscreen {
+            if !self.hidden {
+                unsafe { self.hide_bar(&fg) };
+                let reserve = cfg_cell().lock().map(|g| g.reserve_space).unwrap_or(true);
+                if reserve { appbar::set_suspended(true); }
+            }
+            return;
+        }
+        if self.hidden {
+            let reserve = cfg_cell().lock().map(|g| g.reserve_space).unwrap_or(true);
+            if reserve { appbar::set_suspended(false); }
+            unsafe { self.show_bar() };
+        }
+        let want_edge = !fg.is_empty() && fg_mode == system::ForegroundMode::Maximized;
         let app = if fg.is_empty() { self.last_app.clone() } else { fg };
         let tint = if want_edge { system::foreground_tint() } else { None };
         let mut layout_changed = false;
