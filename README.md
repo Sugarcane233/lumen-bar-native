@@ -2,7 +2,21 @@
 
 一个用纯 Rust 写的 Windows 桌面顶栏：不用 WebView，顶部玻璃由 vendored 的 [RustyFiles `rf-glass`](vendor/rf-glass) 在 GPU 上实时绘制，文字和图标用 Direct2D/DirectWrite 叠加。
 
-![Zen 最大化时的全宽应用着色顶栏](docs/tint-zen-maximized.png)
+<p align="center">
+  <a href="docs/showcase/01-hero.png"><img src="docs/showcase/01-hero.png" alt="Lumen Bar — Liquid glass, natively alive. Real captured UI over an aurora gradient." width="100%"></a>
+</p>
+
+<p align="center"><b>Liquid glass, natively alive.</b><br>
+<sub>Native Rust · GPU-rendered glass · synced lyrics · a music island that unfolds on hover</sub></p>
+
+## 画廊
+
+<p align="center">
+  <a href="docs/showcase/02-now-playing.png"><img src="docs/showcase/02-now-playing.png" alt="The expanded liquid-glass music island: album art, track information, transport controls and a progress bar." width="49%"></a>
+  <a href="docs/showcase/03-closeup.png"><img src="docs/showcase/03-closeup.png" alt="Magnified real captures of the synced lyric slot, collapsed music capsule and system tray." width="49%"></a>
+</p>
+
+> **展示图读法**：三张图是展示合成，不是未经处理的桌面录屏。玻璃顶栏、歌词、托盘、音乐胶囊、封面与控制按钮的像素来自 Windows 真机捕获；极光背景、排版与标注是程序化设计，用来把细节放大给远处的人看。原始捕获是 [顶栏歌词](docs/topbar-left-lyrics.png) 与 [展开的音乐岛](docs/music-island-final-expanded.png)，三张展示图由 [`tools/make_showcase.py`](tools/make_showcase.py) 生成。历史真机验收截图见 [docs/](docs/) 与 [HANDOFF.md](HANDOFF.md)。
 
 ## 功能
 
@@ -41,6 +55,7 @@ cargo build --release
 | `src/lyrics.rs` | 歌词匹配、LRC 解析、播放进度定位与单行槽位文本 |
 | `src/config.rs` / `src/appbar.rs` / `src/gfx.rs` | 配置、AppBar 与图形辅助 |
 | `vendor/rf-glass/` | vendored RustyFiles 玻璃引擎（MIT，见其 `LICENSE`） |
+| `docs/showcase/` / `tools/make_showcase.py` | 对外展示主视觉、特写与可复现的生成脚本 |
 | `docs/` | 真机验收截图 |
 | `HANDOFF.md` | 分阶段开发与真机验收记录 |
 
