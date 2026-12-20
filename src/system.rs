@@ -17,6 +17,38 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const GWL_EXSTYLE: i32 = -20;
+const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const WS_EX_NOREDIRECTIONBITMAP: u32 = 0x0020_0000;
+
+/// Shell and desktop-host windows can be foreground when the wallpaper is clicked,
+/// without being an application that occupies the screen. Apart from the classic
+/// Explorer classes, custom shells (RustyFiles uses a GPUI `Zed::Window`) leave an
+/// untitled, layered tool window covering the desktop. Keep titled tool windows and
+/// ordinary untitled application windows outside this classification.
+fn shell_surface_attributes(class: &str, ex_style: u32, untitled: bool) -> bool {
+    matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "MultitaskingViewFrame")
+        || (untitled
+            && ex_style & WS_EX_TOOLWINDOW != 0
+            && ex_style & WS_EX_NOREDIRECTIONBITMAP != 0)
+}
+
+/// Query the live attributes rather than trusting a process name: the same shell
+/// executable also owns real, titled application windows.
+fn raw_is_shell_surface(h: *mut std::ffi::c_void) -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        #[link_name = "GetClassNameW"] fn raw_class(h: *mut std::ffi::c_void, buf: *mut u16, max: i32) -> i32;
+        #[link_name = "GetWindowLongW"] fn raw_ex_style(h: *mut std::ffi::c_void, index: i32) -> i32;
+    }
+    unsafe {
+        let mut buf = [0u16; 96];
+        let n = raw_class(h, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+        let class = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+        let ex_style = raw_ex_style(h, GWL_EXSTYLE) as u32;
+        shell_surface_attributes(&class, ex_style, GetWindowTextLengthW(HWND(h)) == 0)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PowerInfo {
@@ -300,6 +332,9 @@ pub fn foreground_name() -> String {
     let Some((h, _path, stem)) = foreground_window_info() else {
         return String::new();
     };
+    if raw_is_shell_surface(h.0) {
+        return "桌面".to_string();
+    }
     if matches!(
         stem.as_str(),
         "" | "lumen-bar-native"
@@ -427,6 +462,9 @@ fn rgb_to_tint(rgb: [f64; 3]) -> [f32; 4] {
 /// back to the DWM accent colour and finally to a neutral Windows blue.
 pub fn foreground_tint() -> Option<[f32; 4]> {
     let (hwnd, path, stem) = foreground_window_info()?;
+    if raw_is_shell_surface(hwnd.0) {
+        return None;
+    }
     let key = path.to_lowercase();
     if let Some(cached) = APP_TINTS.get_or_init(|| Mutex::new(std::collections::HashMap::new())).lock().ok().and_then(|g| g.get(&key).copied()) {
         return cached;
@@ -582,7 +620,6 @@ pub fn foreground_fullscreen() -> bool {
         #[link_name = "GetForegroundWindow"] fn raw_foreground() -> *mut c_void;
         #[link_name = "GetWindowRect"] fn raw_window_rect(h: *mut c_void, r: *mut Box4) -> i32;
         #[link_name = "IsWindowVisible"] fn raw_visible(h: *mut c_void) -> i32;
-        #[link_name = "GetClassNameW"] fn raw_class(h: *mut c_void, buf: *mut u16, max: i32) -> i32;
         #[link_name = "MonitorFromWindow"] fn raw_monitor(h: *mut c_void, flags: u32) -> *mut c_void;
         #[link_name = "GetMonitorInfoW"] fn raw_monitor_info(m: *mut c_void, info: *mut MonitorInfo) -> i32;
     }
@@ -595,10 +632,7 @@ pub fn foreground_fullscreen() -> bool {
         if h.is_null() || raw_visible(h) == 0 {
             return false;
         }
-        let mut class = [0u16; 96];
-        let n = raw_class(h, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
-        let class = String::from_utf16_lossy(&class[..n.min(class.len())]);
-        if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "MultitaskingViewFrame") {
+        if raw_is_shell_surface(h) {
             return false;
         }
         let mut r = Box4 { left: 0, top: 0, right: 0, bottom: 0 };
@@ -625,5 +659,29 @@ pub fn foreground_fullscreen() -> bool {
                 && frame.right >= area.right - 1 && frame.bottom >= area.bottom - 1
         };
         covers(&info.rc_monitor) || covers(&info.rc_work)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_hosts_are_shell_surfaces() {
+        assert!(shell_surface_attributes("Progman", 0, false));
+        assert!(shell_surface_attributes("WorkerW", 0, false));
+        assert!(shell_surface_attributes("Shell_TrayWnd", 0, false));
+        // Captured from RustyFiles' visible GPUI wallpaper host.
+        assert!(shell_surface_attributes("Zed::Window", 0x0020_0080, true));
+    }
+
+    #[test]
+    fn real_app_windows_stay_visible_to_the_bar() {
+        assert!(!shell_surface_attributes("Zed::Window", 0x0024_0100, false));
+        assert!(!shell_surface_attributes("Chrome_WidgetWin_1", 0, true));
+        // A tool window without the composition-only style is not a desktop host.
+        assert!(!shell_surface_attributes("Zed::Window", 0x0000_0080, true));
+        // Nor is an untitled window that is still redirected and composition-backed.
+        assert!(!shell_surface_attributes("Zed::Window", 0x0020_0000, true));
     }
 }
