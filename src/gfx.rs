@@ -156,6 +156,13 @@ impl Surface {
         let _ = self.d2d.EndDraw(None, None);
         let _ = self.swap.Present(1, DXGI_PRESENT(0)).ok();
     }
+
+    /// Hand the frame to DWM now, without blocking this thread on a vblank.
+    /// Used by the island, whose clock is paced by DwmFlush on its own thread.
+    pub unsafe fn end_async(&self) {
+        let _ = self.d2d.EndDraw(None, None);
+        let _ = self.swap.Present(0, DXGI_PRESENT(0)).ok();
+    }
 }
 
 pub unsafe fn text_format(

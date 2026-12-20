@@ -7,6 +7,36 @@ fn c(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
+/// Fit one line of text into the left slot. Lyrics can be much longer than an
+/// app name, so trim on a character boundary and keep the ellipsis inside the
+/// space before the tray cluster.
+unsafe fn fit_label(dw: &IDWriteFactory, text: &str, fmt: &IDWriteTextFormat, max_w: f32) -> String {
+    let width = |s: &str| -> Option<f32> {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let layout = dw.CreateTextLayout(&wide, fmt, 4096.0, 120.0).ok()?;
+        let mut metrics: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS = std::mem::zeroed();
+        layout.GetMetrics(&mut metrics).ok()?;
+        Some(metrics.width)
+    };
+    if width(text).is_some_and(|w| w <= max_w) {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut probe = String::with_capacity(out.len() + ch.len_utf8() + 3);
+        probe.push_str(&out);
+        probe.push(ch);
+        probe.push('…');
+        if width(&probe).is_some_and(|w| w <= max_w) {
+            out.push(ch);
+        } else {
+            break;
+        }
+    }
+    out.push('…');
+    out
+}
+
 unsafe fn glass_fill(d2d: &ID2D1DeviceContext, l: f32, t: f32, r: f32, b: f32, radius: f32, color: D2D1_COLOR_F) {
     if r - l < 1.0 || b - t < 1.0 {
         return;
@@ -204,16 +234,22 @@ impl App {
             tx += 28.0;
         }
 
-        // ── foreground app: tiny luminous state dot + a quiet, readable label ──
-        if cfg.show_front_app {
+        // ── left slot: while music is active it follows the sung lyric; with
+        // no session it falls back to the quiet foreground-app label. ──
+        let lyric_on = !self.last_lyric.is_empty();
+        if lyric_on || cfg.show_front_app {
             if let Ok(brush) = d2d.CreateSolidColorBrush(&accent, None) {
                 glass_fill(d2d, 24.0, h * 0.5 - 3.5, 31.0, h * 0.5 + 3.5, 3.5, accent);
             }
             // Label ink follows light/dark glass; the state dot keeps the accent.
             if let Ok(brush) = d2d.CreateSolidColorBrush(&ink, None) {
-                let app: Vec<u16> = self.last_app.encode_utf16().collect();
-                let app_r = D2D_RECT_F { left: 39.0, top: 0.0, right: (tray_l - 18.0).max(220.0), bottom: h };
-                d2d.DrawText(&app, &self.fmt_name, &app_r, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                let right = tray_l - 18.0;
+                let slot_w = (right - 39.0).max(24.0);
+                let source = if lyric_on { self.last_lyric.as_str() } else { self.last_app.as_str() };
+                let fitted = fit_label(&self.dwrite, source, &self.fmt_name, slot_w);
+                let label: Vec<u16> = fitted.encode_utf16().collect();
+                let label_r = D2D_RECT_F { left: 39.0, top: 0.0, right: 39.0 + slot_w, bottom: h };
+                d2d.DrawText(&label, &self.fmt_name, &label_r, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             }
         }
 

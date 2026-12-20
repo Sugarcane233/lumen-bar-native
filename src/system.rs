@@ -359,14 +359,13 @@ pub fn foreground_name() -> String {
     friendly_app_name(&stem, &title)
 }
 
-fn foreground_window_info() -> Option<(HWND, String, String)> {
+fn window_info_for(h: *mut std::ffi::c_void) -> Option<(HWND, String, String)> {
     unsafe {
-        let h = GetForegroundWindow();
-        if h.0.is_null() {
+        if h.is_null() {
             return None;
         }
         let mut pid = 0u32;
-        let _ = GetWindowThreadProcessId(h, Some(&mut pid));
+        let _ = GetWindowThreadProcessId(HWND(h), Some(&mut pid));
         if pid == 0 || pid == GetCurrentProcessId() {
             return None;
         }
@@ -384,7 +383,14 @@ fn foreground_window_info() -> Option<(HWND, String, String)> {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_lowercase();
-        Some((h, path, stem))
+        Some((HWND(h), path, stem))
+    }
+}
+
+fn foreground_window_info() -> Option<(HWND, String, String)> {
+    unsafe {
+        let h = GetForegroundWindow();
+        window_info_for(h.0)
     }
 }
 
@@ -460,17 +466,13 @@ fn rgb_to_tint(rgb: [f64; 3]) -> [f32; 4] {
 /// Resolve the foreground app's colour once per executable. Unknown apps use the
 /// dominant saturated hue of their window/executable icon; monochrome icons fall
 /// back to the DWM accent colour and finally to a neutral Windows blue.
-pub fn foreground_tint() -> Option<[f32; 4]> {
-    let (hwnd, path, stem) = foreground_window_info()?;
-    if raw_is_shell_surface(hwnd.0) {
-        return None;
-    }
+fn tint_for_window(hwnd: HWND, path: &str, stem: &str) -> Option<[f32; 4]> {
     let key = path.to_lowercase();
     if let Some(cached) = APP_TINTS.get_or_init(|| Mutex::new(std::collections::HashMap::new())).lock().ok().and_then(|g| g.get(&key).copied()) {
         return cached;
     }
-    let rgb = brand_rgb(&stem)
-        .or_else(|| unsafe { icon_dominant_rgb(hwnd, &path) })
+    let rgb = brand_rgb(stem)
+        .or_else(|| unsafe { icon_dominant_rgb(hwnd, path) })
         .or_else(system_accent_rgb)
         .unwrap_or([0x2B as f64 / 255.0, 0x7F as f64 / 255.0, 0xFF as f64 / 255.0]);
     let tint = Some(rgb_to_tint(rgb));
@@ -478,6 +480,14 @@ pub fn foreground_tint() -> Option<[f32; 4]> {
         g.insert(key, tint);
     }
     tint
+}
+
+pub fn foreground_tint() -> Option<[f32; 4]> {
+    let (hwnd, path, stem) = foreground_window_info()?;
+    if raw_is_shell_surface(hwnd.0) {
+        return None;
+    }
+    tint_for_window(hwnd, &path, &stem)
 }
 
 static APP_TINTS: OnceLock<Mutex<std::collections::HashMap<String, Option<[f32; 4]>>>> = OnceLock::new();
@@ -641,14 +651,15 @@ fn foreground_mode_for(frame: Box4, monitor: Box4, work: Box4, zoomed: bool, sty
     }
 }
 
-pub fn foreground_mode() -> ForegroundMode {
+/// Classify one concrete top-level window. Shared by the foreground probe
+/// and the visible-maximized-window search below.
+unsafe fn window_mode(h: *mut std::ffi::c_void) -> ForegroundMode {
     use std::ffi::c_void;
     #[repr(C)]
     #[allow(dead_code)] // cb_size/flags are ABI fields consulted by GetMonitorInfoW.
     struct MonitorInfo { cb_size: u32, rc_monitor: Box4, rc_work: Box4, flags: u32 }
     #[link(name = "user32")]
     unsafe extern "system" {
-        #[link_name = "GetForegroundWindow"] fn raw_foreground() -> *mut c_void;
         #[link_name = "GetWindowRect"] fn raw_window_rect(h: *mut c_void, r: *mut Box4) -> i32;
         #[link_name = "IsWindowVisible"] fn raw_visible(h: *mut c_void) -> i32;
         #[link_name = "MonitorFromWindow"] fn raw_monitor(h: *mut c_void, flags: u32) -> *mut c_void;
@@ -661,7 +672,6 @@ pub fn foreground_mode() -> ForegroundMode {
         #[link_name = "DwmGetWindowAttribute"] fn raw_dwm_attr(h: *mut c_void, attr: u32, out: *mut c_void, size: u32) -> i32;
     }
     unsafe {
-        let h = raw_foreground();
         if h.is_null() || raw_visible(h) == 0 {
             return ForegroundMode::Normal;
         }
@@ -689,6 +699,114 @@ pub fn foreground_mode() -> ForegroundMode {
         let style = raw_style(h, -16 /* GWL_STYLE */) as u32;
         let zoomed = raw_zoomed(h) != 0;
         foreground_mode_for(frame, info.rc_monitor, info.rc_work, zoomed, style)
+    }
+}
+
+pub fn foreground_mode() -> ForegroundMode {
+    unsafe {
+        let h = GetForegroundWindow();
+        window_mode(h.0)
+    }
+}
+
+/// The colour that the full-width bar should take from a maximized window
+/// beneath the focused restored window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EdgeTint {
+    pub app: String,
+    pub color: Option<[f32; 4]>,
+}
+
+struct BackdropSearch {
+    own_pid: u32,
+    found: *mut std::ffi::c_void,
+}
+
+/// A visible, restored top-level window must not erase a maximized app behind
+/// it. Prefer the topmost maximized app on the primary monitor, in the same
+/// Z-order Windows reports to the shell. Skip minimized/cloaked windows, owned
+/// dialogs, tool overlays, desktop hosts and our own windows.
+unsafe fn maximized_backdrop_window() -> Option<*mut std::ffi::c_void> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Point { x: i32, y: i32 }
+    type EnumProc = unsafe extern "system" fn(*mut c_void, isize) -> i32;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(cb: Option<EnumProc>, lparam: isize) -> i32;
+        fn GetWindowThreadProcessId(h: *mut c_void, pid: *mut u32) -> u32;
+        fn IsWindowVisible(h: *mut c_void) -> i32;
+        fn IsIconic(h: *mut c_void) -> i32;
+        fn GetWindow(h: *mut c_void, cmd: u32) -> *mut c_void;
+        fn GetWindowLongW(h: *mut c_void, index: i32) -> i32;
+        fn MonitorFromWindow(h: *mut c_void, flags: u32) -> *mut c_void;
+        fn MonitorFromPoint(pt: Point, flags: u32) -> *mut c_void;
+    }
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmGetWindowAttribute(h: *mut c_void, attr: u32, out: *mut c_void, size: u32) -> i32;
+    }
+    unsafe extern "system" fn visit(h: *mut c_void, lparam: isize) -> i32 {
+        if h.is_null() { return 1; }
+        let search = &mut *(lparam as *mut BackdropSearch);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, &mut pid);
+        if pid == 0 || pid == search.own_pid { return 1; }
+        if IsWindowVisible(h) == 0 || IsIconic(h) != 0 || raw_is_shell_surface(h) { return 1; }
+        let ex_style = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        // WS_EX_TOOLWINDOW: overlays/menus, never an anchor for the bar.
+        if ex_style & WS_EX_TOOLWINDOW != 0 { return 1; }
+        // GW_OWNER: an owned dialog/popup; its owner is the real app window.
+        if !GetWindow(h, 4).is_null() { return 1; }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(h, 14 /* DWMWA_CLOAKED */, &mut cloaked as *mut u32 as *mut c_void, std::mem::size_of::<u32>() as u32) == 0 && cloaked != 0 {
+            return 1;
+        }
+        let primary = MonitorFromPoint(Point { x: 0, y: 0 }, 1 /* MONITOR_DEFAULTTOPRIMARY */);
+        let monitor = MonitorFromWindow(h, 2 /* MONITOR_DEFAULTTONEAREST */);
+        if primary.is_null() || monitor.is_null() || primary != monitor { return 1; }
+        // window_mode does the DWM-frame/style classification. Only an ordinary
+        // maximized app anchors the bar; borderless fullscreen is not promoted
+        // into a background anchor when another restored window takes focus.
+        if window_mode(h) == ForegroundMode::Maximized {
+            search.found = h;
+            return 0;
+        }
+        1
+    }
+
+    let mut search = BackdropSearch { own_pid: GetCurrentProcessId(), found: std::ptr::null_mut() };
+    let _ = EnumWindows(Some(visit), &mut search as *mut BackdropSearch as isize);
+    (!search.found.is_null()).then_some(search.found)
+}
+
+/// If a restored real window is in front of a visible maximized app on the
+/// bar's monitor, that maximized app still owns the bar's full-width style and
+/// colour. Explicitly clicking a desktop host still means "floating bar".
+pub fn maximized_backdrop() -> Option<EdgeTint> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() { return None; }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid != GetCurrentProcessId() && raw_is_shell_surface(fg.0) { return None; }
+        if foreground_mode() != ForegroundMode::Normal { return None; }
+        let hwnd = maximized_backdrop_window()?;
+        if let Some((app_hwnd, path, stem)) = window_info_for(hwnd) {
+            let len = GetWindowTextLengthW(app_hwnd);
+            let title = if len > 0 && len < 512 {
+                let mut buf = vec![0u16; (len + 2) as usize];
+                let n = GetWindowTextW(app_hwnd, &mut buf);
+                String::from_utf16_lossy(&buf[..n.max(0) as usize])
+            } else {
+                String::new()
+            };
+            return Some(EdgeTint {
+                app: friendly_app_name(&stem, &title),
+                color: tint_for_window(app_hwnd, &path, &stem),
+            });
+        }
+        Some(EdgeTint { app: "最大化窗口".into(), color: None })
     }
 }
 

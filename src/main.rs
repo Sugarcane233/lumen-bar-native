@@ -9,6 +9,9 @@ mod audio;
 mod appbar;
 mod config;
 mod gfx;
+mod island;
+mod lyrics;
+mod media;
 mod popup;
 mod system;
 mod topbar;
@@ -243,6 +246,11 @@ struct App {
     last_time: String,
     last_date: String,
     last_app: String,
+    /// Text currently shown in the top-left slot while a media session is active.
+    last_lyric: String,
+    lyric_key: String,
+    lyric_state: lyrics::LyricState,
+    lyric_rev: u64,
 }
 
 unsafe fn text_format(
@@ -394,6 +402,10 @@ impl App {
             last_time: String::new(),
             last_date: String::new(),
             last_app: String::new(),
+            last_lyric: String::new(),
+            lyric_key: String::new(),
+            lyric_state: lyrics::LyricState::Missing,
+            lyric_rev: 0,
         };
         app.apply_pointer_region();
         Some(app)
@@ -672,6 +684,14 @@ impl App {
             }
             5 => { let cfg = cfg_cell().lock().map(|g| g.clone()).unwrap_or_default(); popup::toggle(popup::PopupMode::Tray, self.dark, cfg, x as i32 + self.origin_x, self.height); }
             6 => { let cfg = cfg_cell().lock().map(|g| g.clone()).unwrap_or_default(); popup::toggle(popup::PopupMode::Settings, self.dark, cfg, x as i32 + self.origin_x, self.height); }
+            7 => {
+                let mut cfg = cfg_cell().lock().map(|g| g.clone()).unwrap_or_default();
+                cfg.show_island = !cfg.show_island;
+                if let Ok(mut g) = cfg_cell().lock() { *g = cfg.clone(); }
+                let _ = config::save(&cfg);
+                log(&format!("music island enabled={}", cfg.show_island));
+                island::update(self.dark, self.tint, cfg);
+            }
             4 => unsafe { PostQuitMessage(0) },
             _ => {}
         }
@@ -699,7 +719,7 @@ impl App {
         log(&format!("pointer region edge={} ok={ok} ({x},{y},{w},{h})", self.edge_mode));
     }
 
-    fn set_edge_mode(&mut self, edge: bool, tint: Option<[f32; 4]>, dark: bool) {
+    fn set_edge_mode(&mut self, edge: bool, tint: Option<[f32; 4]>, dark: bool, tint_source: &str) {
         let sw = unsafe { GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN) };
         let (ox, oy, w, h) = if edge {
             (0, 0, sw.max(320), BAR_H)
@@ -724,12 +744,12 @@ impl App {
         };
         rf_glass::set_options(self.hwnd.0 as isize, opts);
         self.apply_pointer_region();
-        log(&format!("layout edge={edge} shape=({ox},{oy},{w},{h}) tint={tint:?}"));
+        log(&format!("layout edge={edge} shape=({ox},{oy},{w},{h}) tint={tint:?} source={tint_source:?}"));
     }
 
     /// A different full-screen app took the foreground while the bar stays flush.
     /// Change only the glass colour; its geometry, backdrop and hover state survive.
-    fn set_glass_tint(&mut self, tint: Option<[f32; 4]>, dark: bool) {
+    fn set_glass_tint(&mut self, tint: Option<[f32; 4]>, dark: bool, tint_source: &str) {
         self.tint = tint;
         let opts = rf_glass::GlassOptions {
             dark,
@@ -740,7 +760,7 @@ impl App {
             shadow: None,
         };
         rf_glass::set_options(self.hwnd.0 as isize, opts);
-        log(&format!("tint app={:?} -> {tint:?}", self.last_app));
+        log(&format!("tint app={tint_source:?} -> {tint:?}"));
     }
 
     /// Get out of a fullscreen game's way without activating, moving or
@@ -749,6 +769,7 @@ impl App {
         self.hover = None;
         self.hover_more = false;
         popup::hide();
+        island::hide();
         let ok = ShowWindow(self.hwnd, SW_HIDE);
         self.hidden = true;
         log(&format!("bar hidden for fullscreen app={app:?} show={ok:?}"));
@@ -767,6 +788,9 @@ impl App {
             0,
             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
         );
+        // The island is its own topmost window; restoring the bar must not
+        // bury it underneath the glass during the rest of this tick.
+        island::raise();
         self.hidden = false;
         log(&format!("bar shown after fullscreen app show={shown:?} topmost={positioned:?}"));
     }
@@ -791,9 +815,20 @@ impl App {
             if reserve { appbar::set_suspended(false); }
             unsafe { self.show_bar() };
         }
-        let want_edge = !fg.is_empty() && fg_mode == system::ForegroundMode::Maximized;
+        // A restored window can sit in front of a maximized app. In that case
+        // the maximized app still lies under the bar, so keep the flush shape
+        // and take the colour from that backdrop rather than from the focus.
+        let (want_edge, tint, tint_from) = if !fg.is_empty() && fg_mode == system::ForegroundMode::Maximized {
+            (true, system::foreground_tint(), fg.clone())
+        } else if fg_mode == system::ForegroundMode::Normal {
+            match system::maximized_backdrop() {
+                Some(behind) => (true, behind.color, behind.app),
+                None => (false, None, String::new()),
+            }
+        } else {
+            (false, None, String::new())
+        };
         let app = if fg.is_empty() { self.last_app.clone() } else { fg };
-        let tint = if want_edge { system::foreground_tint() } else { None };
         let mut layout_changed = false;
         let luma = rf_glass::backdrop_luma(self.hwnd.0 as isize);
         // A custom tint is deliberately deep (see rgb_to_tint), so the bar always uses
@@ -801,13 +836,55 @@ impl App {
         let dark = if tint.is_some() { true } else { luma.map(|l| l < 0.45).unwrap_or(self.dark) };
         let tint_changed = tint != self.tint;
         if want_edge != self.edge_mode {
-            self.set_edge_mode(want_edge, tint, dark);
+            self.set_edge_mode(want_edge, tint, dark, &tint_from);
             layout_changed = true;
         } else if tint_changed {
-            self.set_glass_tint(tint, dark);
+            self.set_glass_tint(tint, dark, &tint_from);
             layout_changed = true;
         }
         let dark_changed = dark != self.dark;
+        let island_cfg = cfg_cell().lock().map(|g| g.clone()).unwrap_or_default();
+        island::update(dark, tint, island_cfg);
+        let snap = media::snapshot();
+        let mut lyric_changed = false;
+        if snap.active {
+            let next_key = lyrics::track_key(snap.title.trim(), snap.artist.trim());
+            if next_key != self.lyric_key {
+                self.lyric_key = next_key;
+                self.lyric_state = if self.lyric_key.is_empty() {
+                    lyrics::LyricState::Missing
+                } else {
+                    lyrics::request(snap.title.trim(), snap.artist.trim(), snap.album.trim(), snap.duration_ms).1
+                };
+                // Let the next revision check pick up a lookup that completed
+                // before this tick's first snapshot of the lyric cache.
+                self.lyric_rev = 0;
+                lyric_changed = true;
+            }
+            let rev = lyrics::revision();
+            if rev != self.lyric_rev {
+                if !self.lyric_key.is_empty() {
+                    self.lyric_state = lyrics::status(&self.lyric_key);
+                }
+                self.lyric_rev = rev;
+                lyric_changed = true;
+            }
+            let line = if self.lyric_key.is_empty() {
+                "正在播放音乐".to_owned()
+            } else {
+                lyrics::slot_text(&self.lyric_state, snap.position_now(), snap.duration_ms)
+            };
+            if line != self.last_lyric {
+                self.last_lyric = line;
+                lyric_changed = true;
+            }
+        } else if !self.last_lyric.is_empty() || !self.lyric_key.is_empty() {
+            self.last_lyric.clear();
+            self.lyric_key.clear();
+            self.lyric_state = lyrics::LyricState::Missing;
+            self.lyric_rev = lyrics::revision();
+            lyric_changed = true;
+        }
         let batt = system::power_state().percent;
         let batt_changed = batt != self.battery_pct;
         if batt_changed { self.battery_pct = batt; }
@@ -840,9 +917,9 @@ impl App {
         }
         let state = rf_glass::state(self.hwnd.0 as isize);
         if force || time != self.last_time {
-            log(&format!("tick app={app:?} luma={luma:?} dark={dark} tint={tint:?} edge={} state={state:?}", self.edge_mode));
+            log(&format!("tick app={app:?} luma={luma:?} dark={dark} tint={tint:?} source={tint_from:?} edge={} state={state:?}", self.edge_mode));
         }
-        if force || layout_changed || time != self.last_time || date != self.last_date || app != self.last_app || dark_changed || batt_changed || tray_changed {
+        if force || layout_changed || lyric_changed || time != self.last_time || date != self.last_date || app != self.last_app || dark_changed || batt_changed || tray_changed {
             self.last_time = time;
             self.last_date = date;
             self.last_app = app;
@@ -853,7 +930,7 @@ impl App {
                 popup::set_dark(dark);
                 self.dark = dark;
             }
-            log(&format!("render -> dark={dark} tint={tint:?} app={:?}", self.last_app));
+            log(&format!("render -> dark={dark} tint={tint:?} source={tint_from:?} app={:?}", self.last_app));
             unsafe { self.render() };
             log("render done");
         }
@@ -871,6 +948,7 @@ unsafe fn show_menu(hwnd: HWND, x: i32, y: i32, pinned_key: bool) -> i32 {
     let _ = AppendMenuW(menu, MF_STRING, 3, w!("重新扫描托盘图标"));
     let _ = AppendMenuW(menu, MF_STRING, 5, w!("更多托盘图标…"));
     let _ = AppendMenuW(menu, MF_STRING, 6, w!("设置…"));
+    let _ = AppendMenuW(menu, MF_STRING, 7, w!("隐藏 / 显示音乐岛"));
     let _ = AppendMenuW(menu, MF_STRING, 4, w!("退出 Lumen Bar"));
     let _ = SetForegroundWindow(hwnd);
     let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_TOPALIGN, x, y, None, hwnd, None).0;
@@ -1040,15 +1118,20 @@ fn main() {
         log(&format!("rf_glass::attach -> {attached} state={:?}", rf_glass::state(hwnd.0 as isize)));
         let _ = attached;
         popup::init(on_popup_event);
+        island::init();
+        media::start();
         system::start_workers();
         if cfg.reserve_space { appbar::start(BAR_H); }
-        let _ = SetTimer(Some(hwnd), 1, 400, None);
+    // 100 ms keeps the top-left lyric on the beat while the redraw itself stays
+    // change-driven. The heavier tray/clock work in tick is already gated.
+    let _ = SetTimer(Some(hwnd), 1, 100, None);
         let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
         popup::destroy();
+        island::destroy();
         appbar::stop();
         rf_glass::detach(hwnd.0 as isize);
     }
