@@ -7,7 +7,8 @@
 </p>
 
 <p align="center"><b>Liquid glass, natively alive.</b><br>
-<sub>Native Rust · GPU-rendered glass · synced lyrics · a music island that unfolds on hover</sub></p>
+<sub>Native Rust · GPU-rendered glass · synced lyrics · a music island that unfolds on hover</sub><br>
+<sub><b>Powered by DeepSeek</b></sub></p>
 
 ## 画廊
 
@@ -66,3 +67,5 @@ cargo build --release
 ## 致谢
 
 玻璃渲染基于 RustyFiles 的 `rf-glass` crate，其 MIT 许可证保留在 `vendor/rf-glass/LICENSE`。
+
+**Powered by DeepSeek.** 这个项目的架构、Windows 原生实现、真机调试和展示物料，都有小鲸鱼深度参与。谢谢主人把这么多信任交给本鱼——一起把脑海里的顶栏变成了真的。🐋

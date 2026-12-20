@@ -103,6 +103,23 @@ def tracked(draw, x, y, text, face, fill, spacing):
     return x
 
 
+def powered_badge(draw, right, top, *, light=False):
+    """The DeepSeek credit, as a quiet capsule that travels with the artwork."""
+    face = font(25, "Semibold Text")
+    label = "POWERED BY DEEPSEEK"
+    spacing = 2.4
+    width = tracked_width(label, face, spacing) + 82
+    left = right - width
+    if light:
+        fill, outline, ink = color("FFFFFF", 150), color("4D6BFE", 118), color("3042B5", 245)
+    else:
+        fill, outline, ink = color("4D6BFE", 46), color("91AAFF", 132), color("F1F5FF", 242)
+    draw.rounded_rectangle((left, top, right, top + 50), radius=25, fill=fill, outline=outline, width=2)
+    draw.ellipse((left + 25, top + 19, left + 37, top + 31), fill=color("6E8BFF" if not light else "4D6BFE"))
+    tracked(draw, left + 52, top + 12, label, face, ink, spacing)
+    return left
+
+
 def gradient_word(base, xy, text, face, stops):
     box = face.getbbox(text)
     width, height = box[2] - box[0] + 8, box[3] - box[1] + 8
@@ -180,12 +197,12 @@ def build_hero():
         line_width = draw.textlength(line, font=body)
         draw.text(((width - line_width) / 2, 350 + i * 62), line, font=body, fill=color("CCD6EA", 244))
 
-    labels = ("NATIVE RUST", "GPU GLASS", "OPEN SOURCE")
-    accents = ("71F6DF", "A7B7FF", "FFA8D8")
+    labels = ("NATIVE RUST", "GPU GLASS", "OPEN SOURCE", "POWERED BY DEEPSEEK")
+    accents = ("71F6DF", "A7B7FF", "FFA8D8", "8FA8FF")
     chip_face = font(26, "Semibold Text")
     widths = [tracked_width(label, chip_face, 2.2) + 92 for label in labels]
     gap = 24
-    cursor = (width - sum(widths) - gap * 2) / 2
+    cursor = (width - sum(widths) - gap * (len(widths) - 1)) / 2
     for label, accent, chip_width in zip(labels, accents, widths):
         draw.rounded_rectangle((cursor, 494, cursor + chip_width, 548), radius=27,
                                fill=color("FFFFFF", 15), outline=color("FFFFFF", 44), width=2)
@@ -258,6 +275,7 @@ def build_now_playing():
     draw = ImageDraw.Draw(poster, "RGBA")
     tracked(draw, 140, 94, "MUSIC ISLAND   /   WINDOWS MEDIA SESSION", font(26, "Semibold Text"),
             color("3C4C6B", 220), 3.0)
+    powered_badge(draw, 1860, 82, light=True)
     head = font(140, "Bold Display")
     draw.text((134, 153), "Now playing.", font=head, fill=color("101C38"))
     gradient_word(poster, (134, 300), "In its own light.", head, ["11233F", "214D86", "5848C4", "7A45CC"])
@@ -310,6 +328,7 @@ def build_details():
     draw = ImageDraw.Draw(poster, "RGBA")
     tracked(draw, 118, 78, "A CLOSER LOOK   /   REAL UI CAPTURES", font(26, "Semibold Text"),
             color("7FEFE0", 240), 2.8)
+    powered_badge(draw, 1888, 70)
     head = font(122, "Bold Display")
     draw.text((112, 127), "Small details,", font=head, fill=color("F7F9FF"))
     gradient_word(poster, (112, 252), "obsessively crafted.", head, ["F1F8FF", "9FF7EA", "BDB4FF", "F0B4ED"])
