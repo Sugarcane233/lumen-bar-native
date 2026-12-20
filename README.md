@@ -1,0 +1,48 @@
+# Lumen Bar Native
+
+一个用纯 Rust 写的 Windows 桌面顶栏：不用 WebView，顶部玻璃由 vendored 的 [RustyFiles `rf-glass`](vendor/rf-glass) 在 GPU 上实时绘制，文字和图标用 Direct2D/DirectWrite 叠加。
+
+![Zen 最大化时的全宽应用着色顶栏](docs/tint-zen-maximized.png)
+
+## 功能
+
+- **动态液态玻璃**：跟随桌面壁纸和下方窗口实时变化，按背景亮度自动选择深色或浅色前景。
+- **随窗口形态切换**：普通窗口时是两端的浮空圆角胶囊；应用最大化或全屏时原地变成全宽直条，透明外沿可鼠标穿透。
+- **应用自适应着色**：满宽状态下按前台软件取主色。内置常见应用色表，未收录的程序从窗口图标提取主色调，再回退系统强调色；退出满宽后清除染色。
+- **桌面上手即用**：显示前台应用名、日期时间、Wi‑Fi/音量/电池状态；固定托盘图标支持悬停、点击激活、右键管理。
+- **原生面板**：隐藏托盘图标网格、控制中心、日历、设置窗口。
+- **系统集成**：可选 AppBar 顶部空间预留、开机自启动、配置持久化和单实例。
+
+## 构建与运行
+
+需要 Windows、Rust 工具链（edition 2024）和 MSVC 链接器。项目依赖全部通过 crates.io 或本仓库 `vendor/` 获取。
+
+```powershell
+cd lumen-bar-native
+cargo build --release
+```
+
+将 release 可执行文件放到 `%LOCALAPPDATA%\Programs\LumenBar\LumenBarNative.exe` 后从该目录启动。配置写入 `%APPDATA%\LumenBar\config.json`，运行日志在 `%TEMP%\lumen-bar-native.log`。
+
+## 源码结构
+
+| 路径 | 内容 |
+|---|---|
+| `src/main.rs` | Win32/DirectComposition/Direct2D 顶栏、布局切换与交互 |
+| `src/system.rs` | 前台窗口探测、显示器/工作区判断、应用主色提取 |
+| `src/topbar.rs` | 顶栏内容绘制 |
+| `src/tray.rs` | 托盘枚举、图标与激活 |
+| `src/audio.rs` | 音量与音频设备 |
+| `src/popup.rs` | 图标网格、控制中心、日历、设置 |
+| `src/config.rs` / `src/appbar.rs` / `src/gfx.rs` | 配置、AppBar 与图形辅助 |
+| `vendor/rf-glass/` | vendored RustyFiles 玻璃引擎（MIT，见其 `LICENSE`） |
+| `docs/` | 真机验收截图 |
+| `HANDOFF.md` | 分阶段开发与真机验收记录 |
+
+## 状态
+
+当前为 Windows 11 真机验证的 Phase 3 原生版本。部分控制中心能力仍只读或未完全生效，边界与历史验收证据见 [HANDOFF.md](HANDOFF.md)。
+
+## 致谢
+
+玻璃渲染基于 RustyFiles 的 `rf-glass` crate，其 MIT 许可证保留在 `vendor/rf-glass/LICENSE`。

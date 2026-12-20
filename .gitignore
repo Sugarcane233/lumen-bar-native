@@ -1,0 +1,11 @@
+# Rust build output
+/target/
+
+# Local test captures (stable evidence lives in docs/)
+/live_*.png
+
+# Editor / OS clutter
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak

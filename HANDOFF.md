@@ -1,0 +1,76 @@
+# Lumen Bar Native — HANDOFF（Phase 1 垂直切片，2026-12-20 07:00）
+
+## 一句话
+纯 Rust 原生顶栏骨架已跑通：Win32 窗口（`WS_EX_NOREDIRECTIONBITMAP`）→ D3D11 + DirectComposition → Direct2D/DirectWrite 绘制文字 → **vendored `rf-glass`（RustyFiles MIT）** 在同一 HWND 后面画真正的 GPU 液态玻璃。已以 release 安装并常驻运行。
+
+## 路径 / 运行
+- 源码：`C:\Users\jiaka\Documents\deepseek-harness\default-workspace\lumen-bar-native`
+  - `src/main.rs` — DComp + D2D/DWrite 顶栏；`vendor/rf-glass/` — 原样 vendored 的 RustyFiles `crates/rf-glass`（21 个源文件 + build.rs + LICENSE，Cargo.toml 为独立化改写：显式依赖 windows 0.62 / windows-core / windows-collections 0.3 / log / crossbeam-channel）
+  - `.exe`：`%LOCALAPPDATA%\Programs\LumenBar\LumenBarNative.exe`（release；旧 Tauri 版 `LumenBar.exe` 同目录保留但已停止）
+  - 日志：`%TEMP%\lumen-bar-native.log`
+- 构建：`$env:PATH="$env:USERPROFILE\.cargo\bin;$env:PATH"; cd lumen-bar-native; cargo build --release`。必须从 LocalAppData 运行（workspace 路径下启动异常是历史坑）。
+
+## 已实测（2026-12-20 07:00）
+- 真机：玻璃生效（attach true → Running），全宽 40px，贴屏幕顶，圆角玻璃片，透出下方壁纸/窗口并被 rf-glass 折射+霜化；`backdrop_luma` 自动切深浅字（壁纸亮时深墨字，下方深色窗口时白字），截图 `docs/top-3.png`（浅色）、`docs/top-release.png`（深色）。
+- 内容：左侧=当前焦点程序名（无图标），右侧圆角胶囊=日期「12月20日 周日」+ 时间「HH:MM」，每 400ms tick 仅在有变化时重画。
+- release 内存：WS **78.4 MB**，Private 78.2 MB；CPU 5 秒内 0.125 s（≈单核 2.5%，下方是动态壁纸/应用在动）。单进程，无 WebView 子进程。略低于 80 MB 目标线、高于 50 MB 理想线。
+- 抓屏：当前 rf-glass 走 WGC 会话模式（窗口仍出现在系统截图中）；不满足时自动回退 DXGI duplication + WDA 排除。
+
+## 尚未迁移（Phase 2/3）
+- 托盘图标枚举/绘制/左键激活/右键菜单/更多面板与固定；系统状态胶囊与矢量图标；控制中心（音量/静音/设备切换/亮度/网络/电池）；日历；设置窗口；AppBar 预留；单实例；自启；配置读写。
+- 旧 Tauri 版（`lumen-bar-rs`）里的 `tray.rs / audio.rs / winutil.rs / config.rs / appbar.rs` 与 Tauri 无关，可直接搬入本 crate。
+- 性能未调优（预期可降内存：去 debug 日志、缩 swapchain 缓冲/纹理、避免 400ms 轮询）。
+
+## 07:06 外观按 Gemini 参考调校
+- f_glass::set_look(LookParams { frost: 55.0, tint: 50.0, refraction: 55.0, saturation: 26.0 })：霜化≈11px、饱和度≈1.5×、rim 弯折略收；rf-glass 的 Look 默认 dispersion=0.0（无彩色棱镜边），rim 为中性白高光。release 重新部署（pid 21964，WS 79.7 MB / Private 78.8 MB，5s CPU 0.25s）。截图 docs/top-tuned.png。
+- Gemini 配置里的 GDI BitBlt→JPEG data URL、img 偏移对齐、CSS mask-composite Fresnel、禁嵌套 backdrop-filter 属于 WebView/Tauri 做法；原生版由 rf-glass（WGC/DXGI 抓屏 + HLSL 光学）直接覆盖同样目标，不套用 CSS 部分。
+
+## 07:09 Phase 2a — 托盘图标 + 状态胶囊（仅绘制，尚无交互）
+- 新增 src/tray.rs：Toolhelp32 枚举运行进程 exe ↔ HKCU\Control Panel\NotifyIconSettings 的 IconSnapshot PNG（png crate 解码为 RGBA），按固定顺序 weixin, lumen, rustyfiles, deepseek harness 取 4 个；每 2.5s 重扫，签名变化才重建位图。
+- main.rs：PNG→BGRA 预乘 → D2D CreateBitmap（18px 显示，26px 间距）；状态胶囊 = Segoe Fluent Icons 字形 Wi‑Fi \uE701、音量 \uE767 + D2D 手绘电池(外框/填充/正极)+GetSystemPowerStatus 百分比文字；时钟胶囊不变。截图 docs/top-phase2.png。
+- release 部署实测：pid 31396，WS 78.9 MB / Private 79.7 MB，5s CPU 0.25s，日志 	ray icons loaded: 4、ttach -> true。
+- 仍缺：命中测试/悬停/点击/右键菜单/更多面板/控制中心/日历/设置/AppBar/配置/单实例/自启。托盘图标为静态绘制，轮询来源仍为注册表快照。
+
+## 07:12 Phase 2b — 托盘的交互骨架（部分完成）
+- src/tray.rs：新增进程 PID 匹配 + EnumWindows 找可见有标题顶层窗 + ShowWindow/SetForegroundWindow 激活；pinned_entries(&pinned) 改为按持久化列表排序过滤；DEFAULT_PINNED。
+- main.rs：WM_MOUSEMOVE 命中测试 + hover 圆角高亮（TrackMouseEvent/TME_LEAVE 清 hover）；WM_LBUTTONUP 左键激活/无窗口时 Command::spawn；WM_RBUTTONUP 弹 Win32 原生菜单（CreatePopupMenu+TrackPopupMenu(TPM_RETURNCMD) 于点击坐标、栏下沿）：有图标时「打开 / 激活」「从顶栏移除」，否则/均带「重新扫描托盘图标」「退出 Lumen Bar」；固定列表持久化到 %APPDATA%\LumenBar\native-pinned.txt（tmp+rename）。
+- 实测：release pid 30356，WS 79.4 MB；日志 state=Running、luma=Some(0.0836)→dark=true。PostMessage 点击 Lumen → click lumen: activated window；点击微信 → 前台切换 pp="微信"，两者激活成功。
+- 未实测：右键菜单实际弹出与选择、移除后重启保持、重新扫描恢复默认（代码已编译通过）。
+- 仍然缺：更多托盘面板与挑选未固定图标、控制中心（音量/静音/设备切换/亮度/网络/电池详情）、日历、设置窗口、AppBar 预留、自启动、单实例、release 最终安装验收。
+
+## 07:55 Phase 2c — 设置、自启动、AppBar 的 release 验收
+- 产物：`src/main.rs` 接入原生设置弹窗、更多托盘图标网格、控制中心；`src/config.rs` 读写 `%APPDATA%\LumenBar\config.json`；`src/appbar.rs` 用 `SHAppBarMessage` 预留屏幕顶部 40px，支持运行时注销/重登记；`src/popup.rs` 增加设置页与自启动开关。设置页八个开关均即时生效并写盘。
+- 发布：`cargo build --release` 通过（余下仅旧弹窗代码的死代码警告）。安装包 `%LOCALAPPDATA%\Programs\LumenBar\LumenBarNative.exe` 已更新为 release（912896 字节，SHA-256 前 16 位 `ECA939AAB6C57C1F`，与 `target\release\lumen-bar-native.exe` 一致），运行实例 pid 23776。
+- 真机验收：点顶栏的 `···` 弹出「隐藏的托盘图标」网格；系统区打开控制中心，再进设置。逐项关闭 Wi‑Fi、音量、电池、日期、更多按钮，右端对应胶囊正确缩短或消失；关闭前台应用名，左侧文本消失；全部恢复默认开启。证据见 `docs\verify-phase2c.png`、`docs\verify-hover-more.png`、`docs\verify-popup.png`、`docs\verify-control.png`、`docs\verify-settings-full.png` 及 `docs\v2c-*.png`。
+- AppBar：`SPI_GETWORKAREA` 读到 `(0,40,1920,1080)`；设置里关「预留屏幕空间」后回落到 `top=0`、配置 `reserveSpace=false`；再开立即恢复 `top=40`，日志出现新的 `appbar: register=1` 与 `pos top=0 height=40 width=1920`，无重复或残留。
+- 开机自启动：开关打开后 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 写入 `LumenBarNative = "C:\Users\jiaka\AppData\Local\Programs\LumenBar\LumenBarNative.exe"`，关闭后键值删除；最终保持关闭。
+- 持久化/退出：关闭日期显示 → 点「退出 Lumen Bar」→ 进程退出且 `top=0` → 重新启动 → 自动恢复 `top=40`，右侧只显示时间（`docs\v2c-restart-date-off.png`），随后恢复日期默认开启。最终配置：七项显示/预留开关全部 `true`，`autostart=false`，弹窗已关闭（最终桌面 `docs\verify-phase2c-final.png`）。
+- 仍未回归：托盘右键原生菜单的选择/移除/重扫持久化路径，以及更多网格里点选某个应用启动；控制中心旧有的亮度只读、音频设备切换等行为保持原样。单实例/秒开日历等不在本轮验收范围。
+
+## 08:04 修复：鼠标悬停在顶栏上显示加载转圈
+- 现象与首要根因：用户反馈指针停在顶栏上一直是忙碌转圈。旧实例（pid 23776）已退出，`%TEMP%\lumen-bar-native.log` 末尾为 `PANIC panicked at src\main.rs:676:36: RefCell already borrowed`。顶栏 wndproc 在 `on_left`/`on_right` 持有 `APP.with` 的 `RefCell` 可变借用期间调用弹窗的 `ShowWindow`/`TrackPopupMenu` 等，Windows 可重入派发 `WM_MOUSELEAVE`、`WM_TIMER`、`WM_APP_SYNC`，再次 `borrow_mut()` 使 Rust 在 `extern "system"` 边界 panic，窗口停摆并显示忙碌光标。
+- 第二根因：`main.rs` 与 `popup.rs` 的 `WNDCLASSW.hCursor` 均未设置。`hCursor` 为空时 `DefWindowProc` 保留上一个窗口的光标，因此即使进程正常，从别处带过来的 `WAIT`/`APPSTARTING` 也可能一直挂着。
+- 修复：`main.rs` 的顶栏和 `popup.rs` 弹窗都显式设置 `hCursor: LoadCursorW(None, IDC_ARROW)`；顶栏改用 `with_app()` 访问状态，重入的输入/刷新通知只记到 `PENDING` 位集（LEAVE / TICK / SYNC），等外层借用释放后由 `drain_pending()` 按 `clear_hover`、`tick`、`sync_from_config` 补做，不再二次借用。已读 `GetClassLongPtrW(bar, GCLP_HCURSOR)` 返回 `IDC_ARROW`。
+- 发布：release 重新编译通过（仅旧弹窗死代码警告），安装包 `%LOCALAPPDATA%\Programs\LumenBar\LumenBarNative.exe` 更新为 913408 字节，SHA-256 前 16 位 `7CF225F1D9A1C98D`，与 `target\release\lumen-bar-native.exe` 一致。最终实例 pid 31492，`Responding=True`，改动后日志实跑 57 行、无 panic，前台切换时连续完成 tick/render/AppBar 同步。
+- 验证边界：代码层面重入借用已消除、安装实例稳定存活；显式光标句柄为系统箭头。做自动化鼠标采样时本机有另一路并发输入不断移动指针，`GetCursorInfo` 的视觉光标采样受干扰，最终“真鼠标移上去看到箭头”留给用户侧确认。
+
+## 08:35 Phase 3 收尾 — 动态壁纸实时反射、全屏贴边、透明区穿透
+- 形态：安装版 `%LOCALAPPDATA%\Programs\LumenBar\LumenBarNative.exe` 已常驻。普通桌面是浮空胶囊：DComp 承载面保持 `1920×48`，实际玻璃形状为 `(12,4,1896,44)`，半径 22px；前台应用全屏时只切换可见形状/半径和文字原点，原地变为 `(0,0,1920,48)` 的全宽直条，窗口不移动、不重建 DXGI。前台回到普通窗口后自动还原胶囊。`src/main.rs` 的 `set_edge_mode` / `apply_pointer_region` 负责切换，`src/system.rs::foreground_fullscreen` 判全屏，`src/topbar.rs` 接收 `origin_x/origin_y` 并以浅色墨色绘制随玻璃变化的文字。
+- 用户追加反馈“后面的壁纸是动的，顶栏后面一动不动卡着”：初版误对顶栏启用 `rf_glass::set_freezable(true)`；该引擎默认 `RUSTYFILES_GLASS_BG_FPS=20`，身后 400ms 后还会冻结。最终全部去掉冻结/延后解冻；`main()` 在任何引擎线程启动前设 `RUSTYFILES_GLASS_BG_FPS=0`，关闭后台 20fps 限速，让顶栏玻璃按显示节奏持续跟随背景。部署后直接采样屏幕 `(700,20)` 的玻璃像素，约 1.6 秒内随壁纸从 `(219,198,170)` 变到 `(211,195,169)` 再回到 `(219,197,168)`，确认不再是静止缓存。代价是 GPU 抓屏常开，单核实测约 0.09 秒 CPU/秒，工作集约 99.6 MB。
+- 鼠标穿透：保留 `WM_NCHITTEST` 只把可见区域报告为可命中，并用 `SetWindowRgn` 给窗口加同形区域（浮空为 44px 高的圆角区域，全屏为整屏直条）。最终部署用 `WindowFromPoint` 实测 `(5,5)`、`(5,20)`、`(500,2)`、`(13,5)` 均穿过顶栏命中下面的 `Zed::Window`；可见区 `(500,20)`、`(500,47)` 返回 `LumenBarNative`。
+- 真机验收：临时全屏探针前台时日志出现 `layout edge=true shape=(0,0,1920,48)`，白字、直角、铺满全宽；探针退出后恢复 `layout edge=false shape=(12,4,1896,44)`，截图 `docs/verify-phase3-edge.png`、最终桌面 `docs/verify-phase3-floating.png`。最终 release 921600 字节，SHA-256 `77E40447767AE935B5F25780B4A0EA7951173D84370BC187E4A53CCD9B3BC42E`，安装件与 `target\release\lumen-bar-native.exe` 一致；实例 pid 20676、Responding、当前运行段 9 行日志无 panic。代码改动在 `src/main.rs`、`src/system.rs`、`src/topbar.rs`、`Cargo.toml`（补 `windows-numerics` 直接依赖）；未 commit / push。
+
+## 08:50 全屏应用自适应着色 — 跟随前台软件实时换色
+- 需求演变：用户要求前台全屏时顶栏背景跟随该软件主色；全屏/非全屏自动切换，并适配不同壁纸和页面。保留原有浮空胶囊（不染色、按亮度切深浅文字）与全屏整宽直条形态。
+- `src/system.rs`：`brand_rgb(stem)` 内置 Chrome、Edge、Firefox、VS Code、Cursor、Windows Terminal、PowerShell、微信、QQ、钉钉、飞书、Discord、Slack、Teams、Telegram、WhatsApp、Spotify、Steam、哔哩哔哩、Docker、GitHub Desktop、Obsidian、Office 系列、Acrobat、Photoshop、VLC、网易云音乐、QQ 音乐、酷狗、抖音、英雄联盟客户端、Minecraft 等应用的主色。`rgb_to_tint` 在线性光中把亮色缩到目标亮度 `0.035` 后转回 sRGB，输出 RGBA（alpha `0.82`），保留色相并让白色文字在浅色页面上仍清楚。未知 exe：`icon_dominant_rgb` 先 `WM_GETICON` 取运行时图标（失败则取 exe 图标）转 32px 位图，求高饱和像素色相桶的平均 RGB；无彩色图标再回退 DWM 强调色、最后 `#2B7FFF`。结果按 exe 路径缓存在 `APP_TINTS`。`foreground_tint()` 返回当前前台的着色值，全屏判定仍由 `foreground_fullscreen` 负责。
+- `vendor/rf-glass`：`GlassOptions` 新增 `tint: Option<[f32; 4]>`（`None` 保持原深/浅玻璃；`Some` 在 `Look` 上覆盖 tint），引擎按选项变更通知重绘；旧版原生着色、饱和/霜化、动态背景和形状剪裁不变。`src/main.rs` 的 `set_edge_mode`/`set_glass_tint` 同步更新顶栏跟随色与引擎选项：全屏 `want_edge=true` 时取 `foreground_tint()` 并强制亮色文字，普通窗口清除 tint 并恢复亮度自适应；两个全屏应用直接切换只更新 tint，不重做布局/抓屏。透明像素区的鼠标穿透与 AppBar 预留逻辑未改。
+- 真机验收：隔离 Chrome 打开深色页面时日志 `layout edge=true shape=(0,0,1920,48) tint=Some([0.084579065, 0.20144002, 0.39504546, 0.82])`，`render -> dark=true ... app="Google Chrome"`；截图为铺满全宽、文字白、图标白的深蓝玻璃直条（`docs/tint-chrome-dark.png`）。同一 Chrome 加载纯白页面，玻璃变成较浅的蓝色，白字与白图标清楚，页面白底正常可读（`docs/tint-chrome-white.png`）。退出全屏恢复 `layout edge=false shape=(12,4,1896,44) tint=None` 的悬浮胶囊。
+- 未知软件回退：临时 WinForms 探针（进程 `lumen-fixture`，未写入项目）用运行时生成的橙色图标 `#FF7A20`、白底整屏窗口；日志取到 `tint=Some([0.34744662, 0.14897607, 0.018659703, 0.82])`、`app="Lumen Fixture"`，截图 `docs/tint-icon-fallback.png` 显示琥珀橙棕色顶栏且白字清楚，证明走了图标取色而不是系统强调色兜底。随后同一会话把焦点从该探针切到白色 Chrome 再切回：日志分别出现 `tint app="Lumen Fixture" -> Some([0.084579065,...])` 与 `tint app="Google Chrome" -> Some([0.34744662,...])` 并立即 render，确认双全屏应用之间直接换色。所有测试 Chrome/探针进程已关闭，安装版回到浮空形态（`layout edge=false ... tint=None`）、`Responding=True`。
+- 发布：`cargo build --release` 通过（无新增警告）；`target\release\lumen-bar-native.exe` 与 `%LOCALAPPDATA%\Programs\LumenBar\LumenBarNative.exe` 均为 929792 字节，SHA-256 `D3D18BA219F878D5B489058B178F062B505CD4B9AED057CC569D01A2279135CF`；安装实例 pid 25080。更新前安装件备份 `%LOCALAPPDATA%\Programs\LumenBar\LumenBarNative.exe.0845-before-tint.bak`（旧版 08:35）。未 commit/push。测试边界：真机着色验证了 Chrome 两页与未知 exe 图标回退；内置色表其余软件及单色图标回退未逐个实测。截图保存在 `docs\tint-*.png`。
+
+## 08:57 修复：最大化窗口也进入满宽着色（Zen 真机验收）
+- 主人反馈：Zen Browser 最大化时顶栏仍浮着、没染成应用色。原因：08:35 的布局切换只把覆盖整块显示器的窗口当全屏；Windows 最大化窗口只占工作区（顶部从 y=40 开始），所以虽然 08:50 已支持任意应用色，Zen 最大化仍走浮空分支。
+- 修复：`src/system.rs` 新增显示器工作区/窗口占用探测（`GetMonitorInfoW` 和窗口矩形对照），同时保留整屏全屏判定；`src/main.rs` 的实时 tick 在窗口切换、最小化/恢复、移动或改变尺寸时重新计算布局，`set_edge_mode` 据此切到 `(0,0,1920,48)` 满宽直条并启用 `foreground_tint()`，退出最大化后回到 `(12,4,1896,44)` 浮空胶囊、清 tint 并恢复壁纸亮度自适应。`vendor/rf-glass` 无需再改。
+- 真机验收：安装版启动后把 Zen 窗口还原再最大化，日志在 Zen 最大化时出现 `pointer region edge=true ok=1 (0,0,1920,48)`、`layout edge=true shape=(0,0,1920,48) tint=Some([0.18170947, 0.20829858, 0.24552332, 0.82])`、`tick app="Zen" ... dark=true tint=Some(...) edge=true state=Running`。截图 `docs\tint-zen-maximized.png`（1920×1080，222131 字节，SHA-256 `ec47d6b3304a453b9b7b2d87ad64c4340af8673f428141f635e73fe33382bb39`）：Zen 的 GitHub 页面铺满工作区，顶栏占据顶部 48px、直角全宽、灰蓝染色、白字白图标清楚，网页内容紧贴其下。
+- 往返验收：`ShowWindowAsync(hwnd, 9)` 恢复普通窗口后日志变为 `layout edge=false shape=(12,4,1896,44) tint=None`、`tick app="Zen" ... dark=false tint=None edge=false state=Running`，截图 `docs\tint-zen-restored.png`（1920×1080，220951 字节，SHA-256 `bc85d83ff467138505e221dd2026fce758dfc0e8828f9e5c008f2a2281973d1e`）可见顶栏回到浮空圆角胶囊且未着色；再次最大化日志重新出现满宽着色。另在实际最大化 RustyFiles 时也曾自动进入满宽琥珀色并随还原清除，说明不依赖应用名或 Zen 特判。
+- 发布/状态：`cargo build --release` 通过，保留原有 8 条未使用项警告、无新增警告。release 产物与 `%LOCALAPPDATA%\Programs\LumenBar\LumenBarNative.exe` 均为 929792 字节、SHA-256 `E156258580F6023AF1405B7C58559D3A5118254FE22FE638726E290C11A0A45C`，已替换安装并启动，实例 pid 23508、Responding=True。更新前备份 `%LOCALAPPDATA%\Programs\LumenBar\LumenBarNative.exe.0857-before-maximized-tint.bak`。日志中仅存的 `PANIC` 是 line 267 的 08:04 旧记录，本轮运行段无新 panic。未 commit/push；其他浏览器/游戏及多显示器组合未逐项实测。
