@@ -66,8 +66,13 @@ impl Default for Snapshot {
 impl Snapshot {
     pub fn position_now(&self) -> i64 {
         let pos = if self.playing {
-            self.position_ms
-                + self.sampled.map(|t| t.elapsed().as_millis().min(i64::MAX as u128) as i64).unwrap_or(0)
+            // `sampled` is the instant this raw timeline value first appeared,
+            // not the instant the worker last published it. Some players
+            // (NetEase among them) only refresh Position every couple of
+            // seconds; resetting the anchor on every poll made the clock climb
+            // for 150 ms and snap back to the stale raw value.
+            let elapsed = self.sampled.map(|t| t.elapsed().as_millis().min(3_000) as i64).unwrap_or(0);
+            self.position_ms.saturating_add(elapsed)
         } else {
             self.position_ms
         };
@@ -231,6 +236,10 @@ fn worker() {
     let mut raw_source = String::new();
     let mut art: Option<Arc<Artwork>> = None;
     let mut last_props: Option<Instant> = None;
+    let mut timeline_owner = String::new();
+    let mut last_raw_position: Option<i64> = None;
+    let mut was_playing = false;
+    let mut position_anchor: Option<Instant> = None;
 
     loop {
         if manager.is_none() {
@@ -262,6 +271,10 @@ fn worker() {
             pending.clear();
             *snapshot_cell().lock().unwrap_or_else(|e| e.into_inner()) = Snapshot::default();
             last_props = None;
+            timeline_owner.clear();
+            last_raw_position = None;
+            was_playing = false;
+            position_anchor = None;
             last_key.clear();
             art = None;
             std::thread::sleep(Duration::from_millis(180));
@@ -322,7 +335,24 @@ fn worker() {
             let dur = end.saturating_sub(start);
             duration_ms = dur / 10_000;
             position_ms = pos.saturating_sub(start).clamp(0, dur.max(0)) / 10_000;
+            // Start extrapolating when a new raw value is observed, or when
+            // playback (re)starts. Publishing the same raw value again must
+            // leave the anchor alone so the interpolated clock keeps rising.
+            let owner = format!("{raw_source}\x1f{title}\x1f{artist}");
+            let owner_changed = owner != timeline_owner;
+            if owner_changed {
+                timeline_owner = owner;
+                last_raw_position = None;
+            }
+            let raw_changed = last_raw_position != Some(position_ms);
+            if playing {
+                if raw_changed || !was_playing || owner_changed {
+                    position_anchor = Some(Instant::now());
+                }
+            }
+            last_raw_position = Some(position_ms);
         }
+        was_playing = playing;
 
         let has_title = !title.trim().is_empty();
         let active = has_title || playing;
@@ -340,7 +370,7 @@ fn worker() {
             can_seek: can_seek && duration_ms > 0,
             position_ms,
             duration_ms,
-            sampled: Some(Instant::now()),
+            sampled: position_anchor,
             art: art.clone(),
         };
         let status_log = format!("{raw_source}|{title}|{artist}|{playing}|{active}");

@@ -44,9 +44,11 @@ const CLASS: windows::core::PCWSTR = w!("LumenBarNativeMusicIsland");
 const HOST_W: i32 = 480;
 const HOST_H: i32 = 216;
 const TOP: f32 = 6.5;
-const IDLE_W: f32 = 124.0;
 const ACTIVE_W: f32 = 184.0;
 const COLLAPSED_H: f32 = 29.0;
+// No media session: rest as a small glass pearl rather than a mini player
+// pointing at nothing. Its sleeping spectrum is drawn as geometry, not type.
+const IDLE_W: f32 = COLLAPSED_H;
 const COLLAPSED_R: f32 = 14.5;
 const EXPANDED_W: f32 = 424.0;
 const EXPANDED_H: f32 = 188.0;
@@ -106,7 +108,6 @@ struct Fonts {
     time: IDWriteTextFormat,
     prev: IDWriteTextFormat,
     play: IDWriteTextFormat,
-    note: IDWriteTextFormat,
 }
 
 impl Fonts {
@@ -121,7 +122,6 @@ impl Fonts {
             time: text_format(dw, w!("Segoe UI Variable Text"), DWRITE_FONT_WEIGHT_MEDIUM, 10.5, DWRITE_TEXT_ALIGNMENT_LEADING)?,
             prev: text_format(dw, w!("Segoe Fluent Icons"), DWRITE_FONT_WEIGHT_NORMAL, 15.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
             play: text_format(dw, w!("Segoe Fluent Icons"), DWRITE_FONT_WEIGHT_NORMAL, 20.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
-            note: text_format(dw, w!("Segoe UI Symbol"), DWRITE_FONT_WEIGHT_NORMAL, 13.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         })
     }
 }
@@ -141,6 +141,7 @@ struct Island {
     t: f32,
     vel: f32,
     clock: f32,
+    breath_step: u32,
     hovered: bool,
     leave_since: Option<Instant>,
     tracking: bool,
@@ -171,6 +172,53 @@ thread_local! {
 fn rounded(mut c: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F, a: f32) -> windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
     c.a = (c.a * a).clamp(0.0, 1.0);
     c
+}
+
+unsafe fn fill_disc(d2d: &ID2D1DeviceContext, cx: f32, cy: f32, r: f32, color: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F) {
+    fill_rr(d2d, [cx - r, cy - r, cx + r, cy + r], r, color);
+}
+
+unsafe fn stroke_disc(d2d: &ID2D1DeviceContext, cx: f32, cy: f32, r: f32, color: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F, width: f32) {
+    stroke_rr(d2d, [cx - r, cy - r, cx + r, cy + r], r, color, width);
+}
+
+/// The resting signature: a tiny, slowly breathing equaliser. Every bar is a
+/// rounded rectangle laid out around its true centre, so it stays optically
+/// centred at any DPI without depending on a music glyph's font bearings.
+unsafe fn draw_sleeping_spectrum(d2d: &ID2D1DeviceContext, cx: f32, cy: f32, pearl: bool, accent: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F, opacity: f32, clock: f32) {
+    let count = if pearl { 3 } else { 5 };
+    let pitch = if pearl { 3.35 } else { 6.2 };
+    let bar_w = if pearl { 1.9 } else { 3.2 };
+    let speed = std::f32::consts::TAU / 3.8;
+    for i in 0..count {
+        let off = i as f32 - (count - 1) as f32 * 0.5;
+        let envelope = 1.0 - off.abs() / (count as f32 * 0.67);
+        let wave = 0.5 + 0.5 * (clock * speed + off * 0.78).sin();
+        let h = if pearl {
+            2.8 + envelope * (2.0 + wave * 3.6)
+        } else {
+            5.0 + envelope * (4.5 + wave * 14.0)
+        };
+        let bx = cx + off * pitch;
+        fill_rr(d2d, [bx - bar_w * 0.5, cy - h * 0.5, bx + bar_w * 0.5, cy + h * 0.5], bar_w * 0.5, rounded(accent, opacity * (0.68 + wave * 0.30)));
+    }
+}
+
+/// Vector cover fallback for live sessions that expose no artwork. Also used
+/// by the collapsed playing capsule, so no music symbol is ever font-aligned.
+unsafe fn draw_live_equalizer(d2d: &ID2D1DeviceContext, cx: f32, cy: f32, max_h: f32, accent: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F, clock: f32, playing: bool) {
+    let shapes = [0.34, 0.64, 1.0, 0.76, 0.46];
+    for (i, shape) in shapes.iter().enumerate() {
+        let h = if playing {
+            let phase = clock * (5.4 + i as f32 * 0.95) + i as f32 * 1.55 + (clock * 1.9 + i as f32).sin() * 0.55;
+            max_h * shape * (0.26 + 0.74 * (phase.sin() * 0.5 + 0.5).powf(1.3))
+        } else {
+            max_h * shape
+        };
+        let bx = cx + (i as f32 - 2.0) * max_h * 0.31;
+        let bw = max_h * 0.17;
+        fill_rr(d2d, [bx - bw * 0.5, cy - h * 0.5, bx + bw * 0.5, cy + h * 0.5], bw * 0.5, accent);
+    }
 }
 
 unsafe fn measure(dw: &IDWriteFactory, text: &str, fmt: &IDWriteTextFormat) -> Option<f32> {
@@ -473,6 +521,7 @@ impl Island {
         self.t = 0.0;
         self.vel = 0.0;
         self.clock = 0.0;
+        self.breath_step = u32::MAX;
         self.hovered = false;
         self.leave_since = None;
         self.tracking = false;
@@ -569,6 +618,16 @@ impl Island {
             self.dirty = true;
         }
         self.snap = snap;
+        // Resting pearl: a slow 3.8 s breath needs only 12 fps. Animate only
+        // while it is the visible collapsed shape; expanded, hidden, or
+        // playing states keep their previous frame pacing.
+        let breath_step = if !self.snap.active && self.t < 0.32 {
+            (self.clock * 12.0) as u32
+        } else {
+            u32::MAX
+        };
+        let breathe = breath_step != self.breath_step;
+        self.breath_step = breath_step;
         let target_base = if self.snap.active { ACTIVE_W } else { IDLE_W };
         let mut anim = false;
         if (target_base - self.base).abs() > 0.05 {
@@ -604,7 +663,7 @@ impl Island {
         let envelope = !settled && (want_open || self.t > 0.0005);
         self.apply_hit_region(envelope);
         let geo_changed = self.geo != old_geo;
-        if self.dirty || anim || geo_changed || self.snap.playing {
+        if self.dirty || anim || geo_changed || self.snap.playing || breathe {
             self.dirty = false;
             let render_at = Instant::now();
             self.render();
@@ -679,7 +738,7 @@ impl Island {
                 d2d.DrawBitmap(bmp, Some(&dest), alpha, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
             } else {
                 fill_rr(d2d, art, 8.0, rounded(accent, alpha * 0.24));
-                draw_text(d2d, "\u{266A}", &self.fonts.note, [art[0], art[1], art[2], art[3]], rounded(accent, alpha));
+                draw_live_equalizer(d2d, (art[0] + art[2]) * 0.5, (art[1] + art[3]) * 0.5, 10.0, rounded(accent, alpha), self.clock, self.snap.playing);
             }
             let title = if self.snap.title.trim().is_empty() { "正在播放".to_owned() } else { self.snap.title.trim().to_owned() };
             let fitted = ellipsize(d2d_dw, &title, &self.fonts.pill, self.base - 64.0);
@@ -699,9 +758,18 @@ impl Island {
                 fill_rr(d2d, [bx, y + 14.5 - h * 0.5, bx + 2.8, y + 14.5 + h * 0.5], 1.4, c);
             }
         } else {
-            let note_rect = [x + 10.0, y + 1.0, x + 36.0, y + 28.0];
-            draw_text(d2d, "\u{266B}", &self.fonts.note, note_rect, rounded(accent, alpha));
-            draw_text(d2d, "Lumen Music", &self.fonts.pill, [x + 38.0, y + 1.5, x + self.base - 8.0, y + 27.0], rounded(soft, alpha));
+            // Collapsed standby: one quiet glass pearl holding a sleeping
+            // three-bar spectrum. No brand wordmark, no clipped text and no
+            // font glyph to drift off-centre.
+            let cx = x + self.base * 0.5;
+            let cy = y + COLLAPSED_H * 0.5;
+            let breath = 0.5 + 0.5 * (self.clock * std::f32::consts::TAU / 3.8).sin();
+            let wash = if self.dark { 0.13 + breath * 0.055 } else { 0.11 + breath * 0.045 };
+            fill_disc(d2d, cx, cy, 12.4, rounded(accent, alpha * wash));
+            // A thin ripple travels outwards as the pearl breathes in.
+            let ring_r = 9.3 + breath * 2.1;
+            stroke_disc(d2d, cx, cy, ring_r, rounded(accent, alpha * 0.46 * (1.0 - breath * 0.72)), 0.85);
+            draw_sleeping_spectrum(d2d, cx, cy, true, accent, alpha, self.clock);
         }
     }
 
@@ -730,12 +798,12 @@ impl Island {
         let accent = rounded(col(tone[0], tone[1], tone[2], 1.0), oa);
         let accent_bg = rounded(col(tone[0], tone[1], tone[2], 0.16), oa);
         let live = self.snap.active;
-        let title = if live {
-            if self.snap.title.trim().is_empty() { "正在播放".to_owned() } else { self.snap.title.trim().to_owned() }
-        } else { "Lumen Music".to_owned() };
-        let artist = if live {
-            if self.snap.artist.trim().is_empty() { "未知艺人".to_owned() } else { self.snap.artist.trim().to_owned() }
-        } else { "现在没有在播放音乐".to_owned() };
+        if !live {
+            self.draw_standby_card(d2d, g, ink, soft, accent);
+            return;
+        }
+        let title = if self.snap.title.trim().is_empty() { "正在播放".to_owned() } else { self.snap.title.trim().to_owned() };
+        let artist = if self.snap.artist.trim().is_empty() { "未知艺人".to_owned() } else { self.snap.artist.trim().to_owned() };
         let dw = &self.surface.dwrite;
         let left = g.x + 22.0;
         let info_x = g.x + 116.0;
@@ -752,7 +820,7 @@ impl Island {
         } else {
             fill_rr(d2d, art, 18.0, accent_bg);
             stroke_rr(d2d, art, 18.0, rounded(accent, 0.26), 1.0);
-            draw_text(d2d, "\u{266A}", &self.fonts.play, [art[0], art[1] + 1.0, art[2], art[3] + 1.0], rounded(accent, if live { 1.0 } else { 0.76 }));
+            draw_live_equalizer(d2d, (art[0] + art[2]) * 0.5, (art[1] + art[3]) * 0.5, 30.0, rounded(accent, 0.92), self.clock, self.snap.playing);
         }
         let title_fit = ellipsize(dw, &title, &self.fonts.title, right - info_x);
         draw_text(d2d, &title_fit, &self.fonts.title, [info_x, g.y + 11.0, right, g.y + 37.0], ink);
@@ -828,11 +896,47 @@ impl Island {
                 self.progress_rect = Some((left_bar, py, bar_w));
                 self.hits.push(HitRect { hit: Hit::Progress, rect: [left_bar - 6.0, py - 8.0, right_bar + 6.0, py + 12.0] });
             }
-        } else {
-            // Quiet idle hint: controls wake up with the first playing session.
-            draw_text(d2d, "播放音乐后，这里会出现封面与控制", &self.fonts.badge, [g.x + 22.0, g.y + 118.0, g.x + EXPANDED_W - 22.0, g.y + 142.0], faint);
-            draw_text(d2d, "\u{266B}", &self.fonts.play, [cx - 23.0, g.y + 146.0, cx + 23.0, g.y + 146.0 + 40.0], rounded(accent, 0.46));
         }
+    }
+
+    /// Expanded idle state, deliberately not a skeleton of the live player:
+    /// a centred luminous pearl with the same sleeping spectrum, a calm title
+    /// and one clear instruction. All elements remain optically symmetric.
+    unsafe fn draw_standby_card(
+        &self,
+        d2d: &ID2D1DeviceContext,
+        g: Geo,
+        ink: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+        soft: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+        accent: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+    ) {
+        let cx = g.x + EXPANDED_W * 0.5;
+        let cy = g.y + 68.0;
+        let phase = self.clock * std::f32::consts::TAU / 3.8;
+        let breath = 0.5 + 0.5 * phase.sin();
+        let lift = if self.dark { 1.0 } else { 1.12 };
+        // Layered circles make a soft coloured halo without a flat dark slab.
+        for (r, a) in [(41.0f32, 0.028f32), (34.0, 0.050), (27.0, 0.075)] {
+            fill_disc(d2d, cx, cy, r, rounded(accent, a * lift * (0.72 + 0.52 * breath)));
+        }
+        // An outward ripple and a fixed outer orbit: slow, quiet, alive.
+        let ripple_r = 25.8 + breath * 4.8;
+        stroke_disc(d2d, cx, cy, ripple_r, rounded(accent, 0.50 * (1.0 - breath * 0.76)), 1.05);
+        stroke_disc(d2d, cx, cy, 33.2, rounded(accent, 0.15), 0.8);
+        // The pearl itself and its sleeping five-bar spectrum.
+        let wash = if self.dark { 0.19 + breath * 0.06 } else { 0.16 + breath * 0.05 };
+        fill_disc(d2d, cx, cy, 22.5, rounded(accent, wash));
+        stroke_disc(d2d, cx, cy, 22.5, rounded(accent, 0.44), 1.05);
+        draw_sleeping_spectrum(d2d, cx, cy, false, accent, 1.0, self.clock);
+        // Both formats are leading-aligned. Measure and centre each line
+        // explicitly around the same axis as the pearl (not the card box).
+        let dw = &self.surface.dwrite;
+        let title = "静候一首歌";
+        let title_w = measure(dw, title, &self.fonts.title).unwrap_or(85.0);
+        draw_text(d2d, title, &self.fonts.title, [cx - title_w * 0.5 - 1.0, g.y + 108.0, cx + title_w * 0.5 + 1.0, g.y + 135.0], ink);
+        let hint = "播放音乐后，这里会亮起封面与控制";
+        let hint_w = measure(dw, hint, &self.fonts.artist).unwrap_or(240.0);
+        draw_text(d2d, hint, &self.fonts.artist, [cx - hint_w * 0.5 - 1.0, g.y + 135.0, cx + hint_w * 0.5 + 1.0, g.y + 156.0], soft);
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Hit {
@@ -996,7 +1100,7 @@ pub fn init() {
                 hwnd, surface, fonts, visible: false,
                 snap: Snapshot::default(), art_id: 0, art_bitmap: None, art_tone: DEFAULT_TONE,
                 dark: false, tint: None,
-                base: IDLE_W, t: 0.0, vel: 0.0, clock: 0.0, hovered: false, leave_since: None, tracking: false, hover_btn: None, pressed: None,
+                base: IDLE_W, t: 0.0, vel: 0.0, clock: 0.0, breath_step: u32::MAX, hovered: false, leave_since: None, tracking: false, hover_btn: None, pressed: None,
                 dirty: true,
                 last_tick: Instant::now(), geo: None, hits: Vec::new(), progress_rect: None,
                 origin_x: 0, frame_stop: None, frame_pending: Arc::new(AtomicBool::new(false)), frame_join: None,

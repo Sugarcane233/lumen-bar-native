@@ -15,6 +15,7 @@ mod media;
 mod popup;
 mod system;
 mod topbar;
+mod trayhost;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex as StdMutex, OnceLock};
 
@@ -201,7 +202,8 @@ fn drain_pending() {
 fn log(msg: &str) {
     let path = std::env::temp_dir().join("lumen-bar-native.log");
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{msg}");
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let _ = writeln!(f, "{ms} {msg}");
     }
 }
 
@@ -655,6 +657,19 @@ impl App {
 
     fn on_right(&mut self, x: f32, y: f32) {
         let idx = self.hit_icon(x, y);
+        let sx = x as i32 + self.origin_x;
+        let sy = y as i32 + self.origin_y;
+        if let Some(i) = idx {
+            if let Some(e) = self.tray_entries.get(i) {
+                match trayhost::right_click(&e.exe, &e.name, &e.tooltip, sx, sy) {
+                    Ok(msg) => {
+                        log(&msg);
+                        return;
+                    }
+                    Err(err) => log(&format!("native tray menu unavailable: {err}")),
+                }
+            }
+        }
         let cmd = unsafe { show_menu(self.hwnd, x as i32 + self.origin_x, self.origin_y + self.height - 2, idx.is_some()) };
         match cmd {
             1 => {
@@ -875,6 +890,7 @@ impl App {
                 lyrics::slot_text(&self.lyric_state, snap.position_now(), snap.duration_ms)
             };
             if line != self.last_lyric {
+                log(&format!("lyric switch pos={}ms raw={}ms age={:?}ms line={:?}", snap.position_now(), snap.position_ms, snap.sampled.map(|t| t.elapsed().as_millis()), line));
                 self.last_lyric = line;
                 lyric_changed = true;
             }
@@ -920,6 +936,7 @@ impl App {
             log(&format!("tick app={app:?} luma={luma:?} dark={dark} tint={tint:?} source={tint_from:?} edge={} state={state:?}", self.edge_mode));
         }
         if force || layout_changed || lyric_changed || time != self.last_time || date != self.last_date || app != self.last_app || dark_changed || batt_changed || tray_changed {
+            log(&format!("render cause: force={force} layout={layout_changed} lyric={lyric_changed} time={} date={} app={} dark={dark_changed} batt={batt_changed} tray={tray_changed} lyric_slot={:?}", time != self.last_time, date != self.last_date, app != self.last_app, self.last_lyric));
             self.last_time = time;
             self.last_date = date;
             self.last_app = app;
@@ -1091,6 +1108,20 @@ fn main() {
         APP.with(|cell| *cell.borrow_mut() = Some(app));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(hwnd, Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST), 0, 0, win_w, win_h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        match trayhost::start() {
+            Ok(()) => log(&format!("native tray router ready, forwarding to {:#x}", trayhost::downstream())),
+            Err(err) => log(&format!("native tray router failed: {err}")),
+        }
+        if let Some(target) = std::env::var_os("LUMEN_TRAY_PROBE") {
+            let target = target.to_string_lossy().into_owned();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(2500));
+                match trayhost::right_click(&target, &target, "", 1510, 20) {
+                    Ok(msg) => log(&format!("probe: {msg}")),
+                    Err(err) => log(&format!("probe failed: {err}")),
+                }
+            });
+        }
         APP.with(|cell| {
             if let Some(a) = cell.borrow_mut().as_mut() {
                 a.tick(true);
@@ -1130,6 +1161,7 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        trayhost::shutdown();
         popup::destroy();
         island::destroy();
         appbar::stop();

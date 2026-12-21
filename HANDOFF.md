@@ -129,3 +129,20 @@
 - **刷新与耗电**：主定时器从 400ms 收到 100ms，但重绘仍由状态变化门控，正常歌词约每句一次、进度秒仍只在音乐岛活跃时更新；独立歌词 HTTP/解析不在 UI 线程。左上文字仅一两帧/句变化，不影响音乐岛自己的 180Hz 弹簧线程。
 - **真机验收**：`cargo test --release` **9/9** 通过（歌词解析、匹配评分、译文、索引边界、槽文本等）；release 无错误，仅原有 7 条未使用警告。安装覆盖后进程 pid **33700** Responding，安装件与构建件同为 **1088000 bytes**，SHA-256 `7F41C58B17D081CCCC8CA5B440B94A784F2D5E6F102976F7E66B1BBB78343C9E`。真实桌面正播放 Olivia Rodrigo《drivers license》时日志确认 `netease picked ... match="drivers license — Olivia Rodrigo"`、`ready ... synced=true lines=49 translated=49`；01:24:19 实拍到左上蓝点后「Just like we always talked about」，9 秒后的下一帧左上变为「Yeah, today I drove through the suburbs」，同时中上岛仍显示封面、曲名与 EQ、右侧托盘与时间未被挤压。裁存仅含顶栏的 1920×38 截图 `docs/topbar-left-lyrics.png`。本轮没有打断正在播放的歌曲，因此暂停/停止切换结合状态分支、单测和代码验收，未把人为暂停/停播列为实机复测证据；长文本省略按 DirectWrite 实测宽度逻辑落地，未对极端超长歌词逐帧做视觉截图。
 - **状态**：README、HANDOFF 与记忆已同步；音乐岛、顶栏半透/自适应、最大底窗染色与左上角歌词槽已统一提交（`d5c8085`）并推送到 `origin/main`。
+
+## 2026-12-21 08:13 — 无歌态改成「静息珍珠」（已安装运行）
+
+- **触发与判断**：主人反馈「音乐在没有媒体播放的时候现在的样式太丑了，而且音乐符号没居中，字显示不全，我觉得直接换个风格吧」。旧无歌态用 Segoe UI Symbol 的 `♫` 硬塞进 29px 高的胶囊，另配固定 78px 宽的品牌文字区域，所以字形上下不对称、`Lumen Music` 尾部被裁掉；这不是居中差几个像素的问题，而是无歌态不应该再靠字体硬撑一个迷你播放器。
+- **收起态**：`src/island.rs` 把空闲宽度从 124 改成与高度一致的 29，整条胶囊就是一颗玻璃圆珠。中心三根圆角竖条用几何自绘的「睡着的声纹」，随约 3.8 秒周期的呼吸相位变化；配套蓝色洗光、向外扩散并消隐的细环，收起时没有文字，因此不存在省略、裁切或字体基线问题。`Fonts` 里旧的 `note` 音乐字体已删除。
+- **悬停展开**：无歌态改为 424×188 的待机卡片：上方固定 33.2px 外轨、扩散呼吸环与多层柔光的珍珠徽章，中央五根睡着声纹；下方「静候一首歌」与「播放音乐后，这里会亮起封面与控制」。DirectWrite 这两个格式是 leading 对齐，首版实拍发现文字偏左后，已用 `measure` 实测每行宽度并以圆珠的 `cx` 为中轴显式居中。仅无歌态变化，播放态保留既有封面、标题、艺人、专辑、来源、曲目进度和控制布局；无封面占位的播放态统一使用矢量均衡器。
+- **动画门控**：空闲只在收起可见且弹簧已稳定时按 12 fps 推进呼吸帧，展开、隐藏与播放态不额外加帧；20 fps 预览实测约占单核 20.8%，考虑纯装饰慢呼吸改成 12 fps 后重新发布，未把降帧后的百分比写成实测值。430ms 间隔抓同一块 40×38 区域两帧，1520 像素中 436 像素变化、最大 RGB 差 97，确认是真实动画而非静帧。
+- **验收**：`cargo check` 通过，release 构建成功（仍有 6 条既有未使用警告）。临时的 `LUMEN_ISLAND_PREVIEW_IDLE` 预览钩子只在预览二进制中使用过，最终源码已删除并通过 `grep` 复核无残留。最终安装件 `%LOCALAPPDATA%\Programs\LumenBar\LumenBarNative.exe` 为 **1104384 bytes**，SHA-256 `AA552000EC946F2C3714EE6DEA3B19594F5A926B2D3D0843A4F3F0BF25ED0D88`；无预览环境变量正常启动，进程 PID **15056** Responding。实拍复核：收起为居中的小玻璃珠；悬停文字与徽章完整居中；恢复真实播放后封面/标题/动态声纹与原控制正常（只抓顶栏区域验证，没有暂停或切换用户歌曲）。预览实拍只留临时目录，未当作正式 README 展示图。
+- **工作树状态**：本轮只改 `README.md`、`src/island.rs`、`HANDOFF.md` 及记忆；工作树中另有此前未提交的歌词时钟锚点修复（`src/media.rs` 等）与托盘宿主实验（`src/trayhost.rs`），本轮没有把它们混入发布件之外的提交操作，未创建新 commit、未 push。
+
+## 2026-12-21 08:38 — 托盘右键改为程序原生菜单（通用通知图标协议）
+
+- **目标与方式**：主人要求顶部托盘右键弹出各软件自己的菜单，随后明确「不能每个软件都单独设置」。实现不按 exe 配置：`src/trayhost.rs` 注册隐藏的 `Shell_TrayWnd` 路由窗口，在 `WM_COPYDATA` 中记住程序的 `hWnd/uID/hwnd callback/version` 后原样转发给下游；右键用 `SendNotifyMessageW` 重放该程序自己的图标回调，不模拟界面鼠标，也不调用 RustyFiles 或某个软件专用的菜单代码。左键激活、悬停与 Lumen 自绘菜单兜底保持原样。
+- **协议修正**：未回报版本的图标，旧实现只发 `WM_RBUTTONDOWN/UP`，不足以触发 v4 程序的菜单。现在 `callback_plan` 对未知版本先发 v0 按下/松开，再补发一帧 v4 打包的 `WM_CONTEXTMENU`：`wParam` 为带符号 16 位坐标锚点，`lParam` 低字为事件、高字为 uID；已知 v0/v3/v4 各自按规范发送，避免 v4 菜单双触发。发送前请求 `AllowSetForegroundWindow(pid)`，让程序自己的菜单正常取得焦点。
+- **已在运行的静默图标**：仅转发 `TaskbarCreated` 不会唤醒部分开机后一直在跑的程序。新增通用 `adopt on modify`：当未知图标把自己的 `NIF_MESSAGE` 更新发到路由器时，自动登记并接管；若 `NIM_SETVERSION` 先到则缓存版本请求，等后续更新时配对，仍然没有软件名单。
+- **实测**：`cargo test --release` **13 passed / 0 failed**（其中托盘回调/坐标编码 4 项），构建无新增错误。正式安装件 **1107968 bytes**，SHA-256 `27E3249D46034570EBB79C57BD1F212CAC0D4400A3FB45F132051E1D22FDF6B5`，PID **10104** 无测试环境变量正常启动。主人真实右键微信时抓到 `app=weixin pid=… callbacks=[(0,516),(0,517),(anchor,123)] fg=1`，屏幕实际出现微信原生「退出微信」菜单；G Helper 也抓到第三发带锚点的 `WM_CONTEXTMENU`。最终普通重启的日志里 8 个目标已进回调表：G Helper、两个 Explorer 项、**FlClash（启动广播没覆盖，靠后来 MODIFY 自动接管成功）**、AweSun、RustyFiles、OneNote 与微信。
+- **已知边界**：DeepSeek Harness、Lumen Launchpad、Steam 是本次启动前已存在的静态图标，不回应 `TaskbarCreated`，截至验收尚未发送可接管的状态更新，因此仍走 Lumen 兜底菜单；没有为它们写特殊分支。重启软件/重新登录后可注册；纯静态且从不更新的已运行图标，公开 Win32 接口不给 Explorer 私有回调字段的查询入口。
