@@ -12,8 +12,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetSystemMetrics,
-    PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, MSG, SM_CXSCREEN,
-    WINDOW_EX_STYLE, WNDCLASSW, WM_CLOSE, WM_DESTROY, WS_POPUP,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage, MSG,
+    SM_CXSCREEN, WINDOW_EX_STYLE, WNDCLASSW, WM_CLOSE, WM_DESTROY, WM_TIMER, WS_POPUP,
 };
 
 struct State {
@@ -23,11 +23,20 @@ struct State {
     wanted: i32,
     /// Temporarily withdraw the reserved work area while a fullscreen game owns the display.
     suspended: bool,
+    /// Whether Explorer currently holds a live ABM_NEW registration for this window.
+    registered: bool,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { hwnd: 0, wanted: 0, suspended: false });
+static STATE: Mutex<State> = Mutex::new(State {
+    hwnd: 0,
+    wanted: 0,
+    suspended: false,
+    registered: false,
+});
 const WM_APPBAR: u32 = 0x8000 + 0x31;
 const WM_APPBAR_SUSPEND: u32 = 0x8000 + 0x32;
+const REGISTER_RETRY_TIMER: usize = 0x71;
+const REGISTER_RETRY_MS: u32 = 400;
 /// Callback message offset used by shell AppBars; notifications arrive in lParam.
 const ABN_POSCHANGED: u32 = 1;
 
@@ -112,15 +121,62 @@ unsafe fn apply(hwnd: HWND) {
     SHAppBarMessage(ABM_QUERYPOS, &mut abd);
     let top = abd.rc.top;
     abd.rc = RECT { left: 0, top, right: width, bottom: top + height };
-    SHAppBarMessage(ABM_SETPOS, &mut abd);
-    crate::config::log_line(format!("appbar: pos top={top} height={height} width={width}"));
+    let set = SHAppBarMessage(ABM_SETPOS, &mut abd);
+    crate::config::log_line(format!(
+        "appbar: pos top={top} height={height} width={width} applied={}",
+        set != 0
+    ));
+}
+
+/// Register with Explorer, retrying on a window timer when a stale registration
+/// from a just-terminated instance (or an Explorer still starting) makes ABM_NEW
+/// fail.  A single failed attempt used to leave the desktop with no reservation
+/// until the next fullscreen transition happened to register us again.
+unsafe fn register(hwnd: HWND) {
+    let (height, suspended) = {
+        let st = state();
+        (st.wanted, st.suspended)
+    };
+    if height <= 0 || suspended {
+        return;
+    }
+    let mut ok = abm(ABM_NEW, hwnd, |_| {});
+    if ok == 0 {
+        // Explorer may still hold a dead entry whose HWND value was reused.
+        // Removing this handle is harmless when it was never registered and
+        // lets the second attempt take over when it was.
+        let _ = abm(ABM_REMOVE, hwnd, |_| {});
+        ok = abm(ABM_NEW, hwnd, |_| {});
+    }
+    let registered = ok != 0;
+    state().registered = registered;
+    crate::config::log_line(format!(
+        "appbar: register={} height={height} retry_pending={}",
+        usize::from(registered),
+        !registered
+    ));
+    if registered {
+        let _ = KillTimer(Some(hwnd), REGISTER_RETRY_TIMER);
+        apply(hwnd);
+    } else {
+        let timer = SetTimer(Some(hwnd), REGISTER_RETRY_TIMER, REGISTER_RETRY_MS, None);
+        crate::config::log_line(format!(
+            "appbar: Explorer still releasing reservation; retry timer={timer} every {REGISTER_RETRY_MS}ms"
+        ));
+    }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, _wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_APPBAR {
         // wParam is our own window handle; the notification code lives in lParam.
-        if lparam.0 as u32 == ABN_POSCHANGED {
+        if lparam.0 as u32 == ABN_POSCHANGED && state().registered {
             apply(hwnd);
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_TIMER && _wparam.0 == REGISTER_RETRY_TIMER {
+        if !state().registered {
+            register(hwnd);
         }
         return LRESULT(0);
     }
@@ -128,18 +184,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, _wparam: WPARAM, lparam:
         let suspended = state().suspended;
         if suspended {
             abm(ABM_REMOVE, hwnd, |_| {});
+            state().registered = false;
+            let _ = KillTimer(Some(hwnd), REGISTER_RETRY_TIMER);
             crate::config::log_line("appbar: suspended for fullscreen app");
         } else if state().wanted > 0 {
-            let ok = abm(ABM_NEW, hwnd, |_| {});
-            crate::config::log_line(format!("appbar: resumed register={ok}"));
-            if ok != 0 {
-                apply(hwnd);
-            }
+            register(hwnd);
         }
         return LRESULT(0);
     }
     if msg == WM_CLOSE {
+        let _ = KillTimer(Some(hwnd), REGISTER_RETRY_TIMER);
         abm(ABM_REMOVE, hwnd, |_| {});
+        state().registered = false;
         let _ = DestroyWindow(hwnd);
         return LRESULT(0);
     }
@@ -148,6 +204,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, _wparam: WPARAM, lparam:
             let mut st = state();
             if st.hwnd == hwnd.0 as isize {
                 st.hwnd = 0;
+                st.registered = false;
             }
         }
         PostQuitMessage(0);
@@ -185,13 +242,13 @@ unsafe fn run() {
     };
     // Publish only if reservation is still wanted; a stop() that landed while we were
     // starting up has already reset `wanted`, so this fresh window is simply torn down.
-    let (go, height, suspended) = {
+    let (go, suspended) = {
         let mut st = state();
         if st.wanted > 0 && st.hwnd == 0 {
             st.hwnd = hwnd.0 as isize;
-            (true, st.wanted, st.suspended)
+            (true, st.suspended)
         } else {
-            (false, 0, false)
+            (false, false)
         }
     };
     if !go {
@@ -199,11 +256,7 @@ unsafe fn run() {
         return;
     }
     if !suspended {
-        let ok = abm(ABM_NEW, hwnd, |_| {});
-        crate::config::log_line(format!("appbar: register={ok} height={height}"));
-        if ok != 0 {
-            apply(hwnd);
-        }
+        register(hwnd);
     }
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).as_bool() {

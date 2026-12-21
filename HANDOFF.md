@@ -146,3 +146,9 @@
 - **已在运行的静默图标**：仅转发 `TaskbarCreated` 不会唤醒部分开机后一直在跑的程序。新增通用 `adopt on modify`：当未知图标把自己的 `NIF_MESSAGE` 更新发到路由器时，自动登记并接管；若 `NIM_SETVERSION` 先到则缓存版本请求，等后续更新时配对，仍然没有软件名单。
 - **实测**：`cargo test --release` **13 passed / 0 failed**（其中托盘回调/坐标编码 4 项），构建无新增错误。正式安装件 **1107968 bytes**，SHA-256 `27E3249D46034570EBB79C57BD1F212CAC0D4400A3FB45F132051E1D22FDF6B5`，PID **10104** 无测试环境变量正常启动。主人真实右键微信时抓到 `app=weixin pid=… callbacks=[(0,516),(0,517),(anchor,123)] fg=1`，屏幕实际出现微信原生「退出微信」菜单；G Helper 也抓到第三发带锚点的 `WM_CONTEXTMENU`。最终普通重启的日志里 8 个目标已进回调表：G Helper、两个 Explorer 项、**FlClash（启动广播没覆盖，靠后来 MODIFY 自动接管成功）**、AweSun、RustyFiles、OneNote 与微信。
 - **已知边界**：DeepSeek Harness、Lumen Launchpad、Steam 是本次启动前已存在的静态图标，不回应 `TaskbarCreated`，截至验收尚未发送可接管的状态更新，因此仍走 Lumen 兜底菜单；没有为它们写特殊分支。重启软件/重新登录后可注册；纯静态且从不更新的已运行图标，公开 Win32 接口不给 Explorer 私有回调字段的查询入口。
+
+## 2026-12-21 08:46 — 顶部预留恢复：AppBar 注册失败自动重试
+
+- **现象与根因**：主人发现「顶层预留的空白没了」。实测桌面工作区 `(0,0)-(1920,1080)`，日志启动只有 `appbar: register=0 height=38` 后就再也没有 `appbar: pos`。`src/appbar.rs` 只在启动时对 `ABM_NEW` 尝试一次，失败便静默结束；强制结束旧实例后 Explorer 仍短暂保留旧 AppBar 注册，新实例立即注册会失败，等约 4 秒再用旧二进制启动则 `register=1`、工作区顶部恢复 38px。全屏恢复路径原先也依赖同一次注册成功。
+- **修复**：`State` 记录 `registered`；`register(hwnd)` 统一启动与全屏恢复的注册逻辑，首次失败先对当前句柄 `ABM_REMOVE` 清掉可能被复用的旧绑定，再试一次；仍失败就创建 400ms 的窗口定时器持续重试，成功后销毁定时器并调用 `ABM_SETPOS`。`ABN_POSCHANGED` 仅在已注册时重设位置；暂停全屏时清除 registered 并停表，关闭时注销并停表。`ABM_SETPOS` 返回值也写日志 `applied=true/false`，不再把「尝试过」当「已预留」。
+- **验证**：release 构建通过（保留原有 6 条未使用警告），`cargo test --release` **13 passed / 0 failed**。新安装件 **1108992 bytes**，SHA-256 `79BFF629EF868107C6C9E7760FFC28F38A716317559449B3B32B089302361594`；正常启动 PID **34476**，日志 `register=1 height=38 retry_pending=false`、`pos top=0 height=38 width=1920 applied=true`；`SystemParametersInfo(SPI_GETWORKAREA)` 实测 `(0,38)-(1920,1080)`，桌面可用高度 **1042**。故障来自失败后永久放弃；本次多次正常及快速重启均直接注册成功，重试分支为上机前代码审查与编译验证，未把它写成已实际触发过的日志证据。
