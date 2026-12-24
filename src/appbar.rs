@@ -37,11 +37,35 @@ const WM_APPBAR: u32 = 0x8000 + 0x31;
 const WM_APPBAR_SUSPEND: u32 = 0x8000 + 0x32;
 const REGISTER_RETRY_TIMER: usize = 0x71;
 const REGISTER_RETRY_MS: u32 = 400;
+const RESERVE_WATCHDOG_TIMER: usize = 0x72;
+const RESERVE_WATCHDOG_MS: u32 = 500;
+const SPI_GETWORKAREA: u32 = 0x0030;
 /// Callback message offset used by shell AppBars; notifications arrive in lParam.
 const ABN_POSCHANGED: u32 = 1;
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SystemParametersInfoW(ui_action: u32, ui_param: u32, pv_param: *mut core::ffi::c_void, f_win_ini: u32) -> i32;
+}
+
 fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+unsafe fn work_area_top() -> Option<i32> {
+    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rect as *mut RECT as *mut core::ffi::c_void, 0) != 0 {
+        Some(rect.top)
+    } else {
+        None
+    }
+}
+
+/// Explorer can discard a shell AppBar after very fast suspend/resume cycles
+/// while an older ABM_NEW still makes the registration flag look healthy.
+/// Only trust the real desktop work area, not that stale flag.
+fn reservation_missing(registered: bool, suspended: bool, wanted: i32, observed_top: Option<i32>) -> bool {
+    registered && !suspended && wanted > 0 && observed_top.is_some_and(|top| top < wanted)
 }
 
 pub fn start(height: i32) {
@@ -70,7 +94,12 @@ pub fn set_suspended(suspend: bool) {
     };
     if hwnd != 0 {
         unsafe {
-            let _ = PostMessageW(Some(HWND(hwnd as *mut core::ffi::c_void)), WM_APPBAR_SUSPEND, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(
+                Some(HWND(hwnd as *mut core::ffi::c_void)),
+                WM_APPBAR_SUSPEND,
+                WPARAM(usize::from(suspend)),
+                LPARAM(0),
+            );
         }
     }
 }
@@ -157,8 +186,10 @@ unsafe fn register(hwnd: HWND) {
     ));
     if registered {
         let _ = KillTimer(Some(hwnd), REGISTER_RETRY_TIMER);
+        let _ = SetTimer(Some(hwnd), RESERVE_WATCHDOG_TIMER, RESERVE_WATCHDOG_MS, None);
         apply(hwnd);
     } else {
+        let _ = KillTimer(Some(hwnd), RESERVE_WATCHDOG_TIMER);
         let timer = SetTimer(Some(hwnd), REGISTER_RETRY_TIMER, REGISTER_RETRY_MS, None);
         crate::config::log_line(format!(
             "appbar: Explorer still releasing reservation; retry timer={timer} every {REGISTER_RETRY_MS}ms"
@@ -174,26 +205,56 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, _wparam: WPARAM, lparam:
         }
         return LRESULT(0);
     }
-    if msg == WM_TIMER && _wparam.0 == REGISTER_RETRY_TIMER {
-        if !state().registered {
-            register(hwnd);
+    if msg == WM_TIMER {
+        if _wparam.0 == REGISTER_RETRY_TIMER {
+            if !state().registered {
+                register(hwnd);
+            }
+            return LRESULT(0);
         }
-        return LRESULT(0);
+        if _wparam.0 == RESERVE_WATCHDOG_TIMER {
+            let (missing, observed, wanted, registered) = {
+                let st = state();
+                let observed = work_area_top();
+                (reservation_missing(st.registered, st.suspended, st.wanted, observed), observed, st.wanted, st.registered)
+            };
+            if missing {
+                crate::config::log_line(format!(
+                    "appbar: reservation missing workarea_top={observed:?} expected={wanted} registered={registered}; forcing re-register"
+                ));
+                // Clear both Explorer's possibly ghost entry and our cached flag,
+                // then recreate the reservation through the normal retry path.
+                let _ = abm(ABM_REMOVE, hwnd, |_| {});
+                state().registered = false;
+                register(hwnd);
+            }
+            return LRESULT(0);
+        }
     }
     if msg == WM_APPBAR_SUSPEND {
-        let suspended = state().suspended;
+        let (suspended, wanted, was_registered) = {
+            let st = state();
+            (st.suspended, st.wanted, st.registered)
+        };
         if suspended {
+            let _ = KillTimer(Some(hwnd), RESERVE_WATCHDOG_TIMER);
+            let _ = KillTimer(Some(hwnd), REGISTER_RETRY_TIMER);
             abm(ABM_REMOVE, hwnd, |_| {});
             state().registered = false;
-            let _ = KillTimer(Some(hwnd), REGISTER_RETRY_TIMER);
-            crate::config::log_line("appbar: suspended for fullscreen app");
-        } else if state().wanted > 0 {
+            if was_registered {
+                crate::config::log_line("appbar: suspended for fullscreen app");
+            }
+        } else if wanted > 0 && !was_registered {
+            // Stale suspend/resume notifications are common while a launcher
+            // animates. Each message converges on the latest suspended flag,
+            // and a healthy registration is never needlessly recreated.
             register(hwnd);
         }
         return LRESULT(0);
     }
     if msg == WM_CLOSE {
         let _ = KillTimer(Some(hwnd), REGISTER_RETRY_TIMER);
+        let _ = KillTimer(Some(hwnd), RESERVE_WATCHDOG_TIMER);
         abm(ABM_REMOVE, hwnd, |_| {});
         state().registered = false;
         let _ = DestroyWindow(hwnd);
@@ -262,5 +323,21 @@ unsafe fn run() {
     while GetMessageW(&mut msg, None, 0, 0).as_bool() {
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_repairs_missing_reservation_but_not_live_or_suspended_bar() {
+        assert!(reservation_missing(true, false, 40, Some(0)));
+        assert!(reservation_missing(true, false, 40, Some(38)));
+        assert!(!reservation_missing(true, false, 40, Some(40)));
+        assert!(!reservation_missing(true, true, 40, Some(0)));
+        assert!(!reservation_missing(false, false, 40, Some(0)));
+        assert!(!reservation_missing(true, false, 0, Some(0)));
+        assert!(!reservation_missing(true, false, 40, None));
     }
 }

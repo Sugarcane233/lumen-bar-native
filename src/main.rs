@@ -23,6 +23,9 @@ const WM_APP_SYNC: u32 = 0x8000 + 1;
 /// Height of the reserved band and the full-width edge bar. The floating capsule
 /// shares its bottom edge with this band, so the work area matches what we draw.
 const BAR_H: i32 = 38;
+/// Space reserved from maximized windows. Keep the original roomy 40 px
+/// work-area inset while the visible surface stays a slim 38 px.
+const BAR_RESERVED_H: i32 = 40;
 /// The visible floating capsule: 34 px tall, ending at BAR_Y + BAR_VISIBLE_H == BAR_H.
 const BAR_X: i32 = 12;
 const BAR_Y: i32 = 4;
@@ -57,7 +60,7 @@ fn on_popup_event(ev: popup::PopupEvent) {
             }
             if c.reserve_space != old_reserve {
                 if c.reserve_space {
-                    appbar::start(BAR_H);
+                    appbar::start(BAR_RESERVED_H);
                 } else {
                     appbar::stop();
                 }
@@ -1152,7 +1155,7 @@ fn main() {
         island::init();
         media::start();
         system::start_workers();
-        if cfg.reserve_space { appbar::start(BAR_H); }
+        if cfg.reserve_space { appbar::start(BAR_RESERVED_H); }
     // 100 ms keeps the top-left lyric on the beat while the redraw itself stays
     // change-driven. The heavier tray/clock work in tick is already gated.
     let _ = SetTimer(Some(hwnd), 1, 100, None);
