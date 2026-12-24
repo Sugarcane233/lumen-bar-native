@@ -91,6 +91,7 @@ enum Hit {
     None,
     Button(Btn),
     Progress,
+    OpenSource,
 }
 
 #[derive(Clone, Copy)]
@@ -257,6 +258,34 @@ unsafe fn ellipsize(dw: &IDWriteFactory, text: &str, fmt: &IDWriteTextFormat, ma
 fn fmt_time(ms: i64) -> String {
     let total = (ms.max(0) / 1000) as i64;
     format!("{}:{:02}", total / 60, total % 60)
+}
+
+/// Follow the media session back to its owner. Desktop players expose their
+/// executable name in `raw_source`; packaged players expose an AUMID. Prefer
+/// waking the existing process so its playback state is left untouched.
+fn activate_media_source(raw_source: &str) -> &'static str {
+    let source = raw_source.trim();
+    if source.is_empty() {
+        return "no-source";
+    }
+    let packaged = source.contains('!') && !source.to_ascii_lowercase().ends_with(".exe");
+    if packaged {
+        return match std::process::Command::new("explorer.exe")
+            .arg(format!("shell:AppsFolder\\{source}"))
+            .spawn()
+        {
+            Ok(_) => "launched-packaged",
+            Err(_) => "failed",
+        };
+    }
+    match crate::tray::activate_or_launch(source) {
+        "failed" => {
+            // Shell execution resolves App Paths that CreateProcess does not.
+            crate::system::open_uri(source);
+            "shell-opened"
+        }
+        outcome => outcome,
+    }
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -720,7 +749,7 @@ impl Island {
         self.surface.end_async();
     }
 
-    unsafe fn draw_collapsed(&self, d2d: &ID2D1DeviceContext, alpha: f32) {
+    unsafe fn draw_collapsed(&mut self, d2d: &ID2D1DeviceContext, alpha: f32) {
         let (ink, soft) = if self.dark {
             (col(0.957, 0.976, 1.0, 1.0), col(0.89, 0.94, 1.0, 0.74))
         } else {
@@ -733,6 +762,7 @@ impl Island {
         let d2d_dw = &self.surface.dwrite;
         if self.snap.active {
             let art = [x + 6.0, y + 4.0, x + 27.0, y + 25.0];
+            self.hits.push(HitRect { hit: Hit::OpenSource, rect: art });
             if let Some(bmp) = &self.art_bitmap {
                 let dest = D2D_RECT_F { left: art[0], top: art[1], right: art[2], bottom: art[3] };
                 d2d.DrawBitmap(bmp, Some(&dest), alpha, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
@@ -743,6 +773,8 @@ impl Island {
             let title = if self.snap.title.trim().is_empty() { "正在播放".to_owned() } else { self.snap.title.trim().to_owned() };
             let fitted = ellipsize(d2d_dw, &title, &self.fonts.pill, self.base - 64.0);
             draw_text(d2d, &fitted, &self.fonts.pill, [x + 32.0, y + 1.5, x + self.base - 30.0, y + 27.0], rounded(ink, alpha));
+            let title_w = measure(d2d_dw, &fitted, &self.fonts.pill).unwrap_or(self.base - 64.0).min(self.base - 62.0);
+            self.hits.push(HitRect { hit: Hit::OpenSource, rect: [x + 32.0, y + 1.5, x + 32.0 + title_w, y + 27.0] });
             // Tiny live equaliser on the right, driven by the island's own
             // animation clock (not frame time) for an organic liquid pulse.
             let t = self.clock;
@@ -822,8 +854,11 @@ impl Island {
             stroke_rr(d2d, art, 18.0, rounded(accent, 0.26), 1.0);
             draw_live_equalizer(d2d, (art[0] + art[2]) * 0.5, (art[1] + art[3]) * 0.5, 30.0, rounded(accent, 0.92), self.clock, self.snap.playing);
         }
+        self.hits.push(HitRect { hit: Hit::OpenSource, rect: art });
         let title_fit = ellipsize(dw, &title, &self.fonts.title, right - info_x);
         draw_text(d2d, &title_fit, &self.fonts.title, [info_x, g.y + 11.0, right, g.y + 37.0], ink);
+        let title_w = measure(dw, &title_fit, &self.fonts.title).unwrap_or(right - info_x).min(right - info_x);
+        self.hits.push(HitRect { hit: Hit::OpenSource, rect: [info_x, g.y + 11.0, info_x + title_w, g.y + 37.0] });
         let artist_fit = ellipsize(dw, &artist, &self.fonts.artist, right - info_x);
         draw_text(d2d, &artist_fit, &self.fonts.artist, [info_x, g.y + 36.0, right, g.y + 56.0], soft);
         if !self.snap.album.trim().is_empty() && live {
@@ -940,11 +975,13 @@ impl Island {
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Hit {
-        if self.t < 0.95 {
-            return Hit::None;
-        }
         for h in &self.hits {
             if hit(h.rect, x, y) {
+                // Source shortcuts are available even on the resting capsule;
+                // transport controls wait until the card has fully settled.
+                if self.t < 0.95 && h.hit != Hit::OpenSource {
+                    continue;
+                }
                 return h.hit;
             }
         }
@@ -995,6 +1032,11 @@ impl Island {
             Hit::Button(Btn::Toggle) if self.snap.can_toggle => media::send(Command::Toggle),
             Hit::Button(Btn::Prev) if self.snap.can_prev => media::send(Command::Previous),
             Hit::Button(Btn::Next) if self.snap.can_next => media::send(Command::Next),
+            Hit::OpenSource if self.snap.active => {
+                let raw = self.snap.raw_source.trim().to_owned();
+                let outcome = activate_media_source(&raw);
+                main_log!("island: open source {:?} -> {}", raw, outcome);
+            }
             Hit::Progress => {
                 if let Some((left, _py, bw)) = self.progress_rect {
                     if self.snap.can_seek && self.snap.duration_ms > 0 && bw > 0.0 {
