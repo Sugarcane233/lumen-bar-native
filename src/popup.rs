@@ -56,8 +56,10 @@ pub enum Action {
     WifiSettings,
     BtSettings,
     ToggleMute,
+    ToggleMicMute,
     SetVolume(u8),
     SwitchAudio(String),
+    SwitchInput(String),
     SetBrightness(u8),
     OpenSoundSettings,
     OpenDisplaySettings,
@@ -147,6 +149,8 @@ struct PopupState {
     vol: u8,
     muted: bool,
     devices: Vec<AudioDevice>,
+    inputs: Vec<AudioDevice>,
+    mic_muted: Option<bool>,
     brightness: Option<i32>,
     net: system::NetState,
     power: system::PowerInfo,
@@ -198,11 +202,13 @@ const TRAY_FONT_SIZE: f32 = 11.5;
 const TRAY_MIN_FONT_SIZE: f32 = 10.0;
 const TRAY_LABEL_SAFETY: f32 = 2.0;
 
-fn desired_size(mode: PopupMode, n_devices: usize, n_tray: usize) -> (i32, i32) {
+fn desired_size(mode: PopupMode, n_devices: usize, n_inputs: usize, n_tray: usize) -> (i32, i32) {
     match mode {
         PopupMode::Control => {
-            let dev_rows = n_devices.clamp(1, 5) as i32;
-            (360, 290 + dev_rows * 34 + 54)
+            // Output and input each get a section heading plus at most five
+            // rows; an empty section still reserves one row for its hint.
+            let dev_rows = (n_devices.clamp(1, 5) + n_inputs.clamp(1, 5)) as i32;
+            (360, 372 + dev_rows * 34)
         }
         PopupMode::Calendar => (336, 366),
         PopupMode::Tray => {
@@ -281,6 +287,8 @@ impl PopupState {
             self.muted = m;
         }
         self.devices = audio::devices(true);
+        self.inputs = audio::devices(false);
+        self.mic_muted = audio::capture_muted();
         self.brightness = system::cached_brightness();
         self.net = system::net_state();
         self.power = system::power_state();
@@ -326,7 +334,7 @@ impl PopupState {
             PopupMode::Settings => {}
         }
 
-        let (pw, ph) = desired_size(mode, self.devices.len(), self.tray_entries.len());
+        let (pw, ph) = desired_size(mode, self.devices.len(), self.inputs.len(), self.tray_entries.len());
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let sh = GetSystemMetrics(SM_CYSCREEN);
         let (x, y) = match mode {
@@ -558,6 +566,62 @@ impl PopupState {
                 }
                 draw_text(d2d, &dev.name, &self.fonts.small, [pad + 28.0, ry, w - pad - 10.0, ry + 30.0], ink);
                 ry += 34.0;
+            }
+        }
+
+        // Audio input devices: select the default microphone and mute it
+        // directly on the capture endpoint, matching the output controls.
+        let iy = ry + 6.0;
+        draw_text(d2d, "音频输入", &self.fonts.small, [pad + 4.0, iy, pad + 120.0, iy + 20.0], ink_soft);
+        if let Some(muted) = self.mic_muted {
+            let mic_r = [w - pad - 108.0, iy - 1.0, w - pad, iy + 21.0];
+            let mic_i = self.push_hit(mic_r, Action::ToggleMicMute);
+            fill_rr(
+                d2d,
+                mic_r,
+                8.0,
+                if muted {
+                    accent_soft
+                } else if self.is_hovered(mic_i) {
+                    card_hover
+                } else {
+                    card
+                },
+            );
+            stroke_rr(d2d, mic_r, 8.0, if muted { accent } else { card_border }, 1.0);
+            draw_text(
+                d2d,
+                if muted { "麦克风已静音" } else { "静音麦克风" },
+                &self.fonts.small_c,
+                mic_r,
+                if muted { accent } else { ink },
+            );
+        } else {
+            let no_mic = [w - pad - 120.0, iy, w - pad, iy + 20.0];
+            draw_text(d2d, "未检测到麦克风", &self.fonts.small_r, no_mic, ink_soft);
+        }
+        let mut iry = iy + 22.0;
+        let ins = self.inputs.iter().take(5).cloned().collect::<Vec<_>>();
+        if ins.is_empty() {
+            draw_text(d2d, "未检测到音频输入设备", &self.fonts.small, [pad + 8.0, iry, w - pad, iry + 28.0], ink_soft);
+        } else {
+            for dev in ins {
+                let dr = [pad, iry, w - pad, iry + 30.0];
+                let idx = self.push_hit(dr, Action::SwitchInput(dev.id.clone()));
+                let bg_c = if dev.is_default {
+                    accent_soft
+                } else if self.is_hovered(idx) {
+                    card_hover
+                } else {
+                    card
+                };
+                fill_rr(d2d, dr, 9.0, bg_c);
+                if dev.is_default {
+                    stroke_rr(d2d, dr, 9.0, accent, 1.0);
+                    draw_text(d2d, "\u{E73E}", &self.fonts.icon_sm, [pad + 6.0, iry, pad + 26.0, iry + 30.0], accent);
+                }
+                draw_text(d2d, &dev.name, &self.fonts.small, [pad + 28.0, iry, w - pad - 10.0, iry + 30.0], ink);
+                iry += 34.0;
             }
         }
 
@@ -998,6 +1062,22 @@ impl PopupState {
                     self.render();
                 }
             }
+            Action::ToggleMicMute => {
+                let Some(current) = self.mic_muted else { return };
+                let next = !current;
+                if audio::set_capture_muted(next) {
+                    // Read back the endpoint so the pill reflects what Windows
+                    // actually applied, not merely the click we dispatched.
+                    self.mic_muted = audio::capture_muted().or(Some(next));
+                    crate::config::log_line(format!(
+                        "control center: microphone muted={}",
+                        self.mic_muted.unwrap_or(next)
+                    ));
+                    self.render();
+                } else {
+                    crate::config::log_line("control center: microphone mute failed");
+                }
+            }
             Action::SwitchAudio(id) => {
                 if audio::set_default(&id) {
                     self.devices = audio::devices(true);
@@ -1007,6 +1087,28 @@ impl PopupState {
                         self.emit(PopupEvent::VolumeChanged(v, m));
                     }
                     self.render();
+                }
+            }
+            Action::SwitchInput(id) => {
+                let name = self
+                    .inputs
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                if audio::set_default(&id) {
+                    self.inputs = audio::devices(false);
+                    self.mic_muted = audio::capture_muted();
+                    let is_default = self.inputs.iter().any(|d| d.id == id && d.is_default);
+                    crate::config::log_line(format!(
+                        "control center: input -> {} (default={} muted={})",
+                        name,
+                        is_default,
+                        self.mic_muted.map(|m| m.to_string()).unwrap_or_else(|| "n/a".into())
+                    ));
+                    self.render();
+                } else {
+                    crate::config::log_line(format!("control center: input switch failed: {name}"));
                 }
             }
             Action::CalPrev => {
@@ -1146,6 +1248,11 @@ impl PopupState {
                         self.muted = m;
                         dirty = true;
                     }
+                }
+                let mic_muted = audio::capture_muted();
+                if mic_muted != self.mic_muted {
+                    self.mic_muted = mic_muted;
+                    dirty = true;
                 }
                 if dirty {
                     self.render();
@@ -1296,6 +1403,8 @@ pub fn init(cb: EventCb) {
                 vol: 50,
                 muted: false,
                 devices: Vec::new(),
+                inputs: Vec::new(),
+                mic_muted: None,
                 brightness: None,
                 net: system::NetState::default(),
                 power: system::PowerInfo::default(),
@@ -1347,4 +1456,19 @@ pub fn destroy() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_center_reserves_rows_for_output_and_input_lists() {
+        // Heading + one hint row for each empty list still fit above the footer.
+        assert_eq!(desired_size(PopupMode::Control, 0, 0, 0), (360, 440));
+        assert_eq!(desired_size(PopupMode::Control, 1, 1, 0), (360, 440));
+        assert_eq!(desired_size(PopupMode::Control, 2, 3, 0), (360, 542));
+        // Long hot-plug histories are capped to five visible rows per list.
+        assert_eq!(desired_size(PopupMode::Control, 99, 99, 0), (360, 712));
+    }
 }

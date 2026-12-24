@@ -10,15 +10,20 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
 };
 
-fn endpoint() -> Option<IAudioEndpointVolume> {
+fn endpoint_for(render: bool) -> Option<IAudioEndpointVolume> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let flow = if render { eRender } else { eCapture };
+        let device = enumerator.GetDefaultAudioEndpoint(flow, eConsole).ok()?;
         let vol: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
         Some(vol)
     }
+}
+
+fn endpoint() -> Option<IAudioEndpointVolume> {
+    endpoint_for(true)
 }
 
 pub fn get() -> Option<(u8, bool)> {
@@ -40,6 +45,18 @@ pub fn set(level: u8) -> bool {
 
 pub fn set_mute(muted: bool) -> bool {
     let Some(v) = endpoint() else { return false };
+    unsafe { v.SetMute(muted, std::ptr::null()).is_ok() }
+}
+
+/// Mute state of Windows' default capture endpoint (console role).
+/// `None` means the machine currently has no active microphone.
+pub fn capture_muted() -> Option<bool> {
+    let v = endpoint_for(false)?;
+    unsafe { v.GetMute().ok().map(|mute| mute.as_bool()) }
+}
+
+pub fn set_capture_muted(muted: bool) -> bool {
+    let Some(v) = endpoint_for(false) else { return false };
     unsafe { v.SetMute(muted, std::ptr::null()).is_ok() }
 }
 
